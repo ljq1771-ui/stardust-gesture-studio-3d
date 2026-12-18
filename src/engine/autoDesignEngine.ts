@@ -148,11 +148,14 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 }
 
 /**
- * Portrait & Logo High-Precision 3D Particle Sampler:
- * - Uses 3x3 Sobel gradient edge detection so facial features (eyes, brows, nose, lips, hair)
- *   receive high-density importance-weighted particles via CDF sampling.
- * - Automatically strips uniform studio backgrounds on opaque JPG portraits with soft portrait framing.
- * - Sculpts luminance-driven 3D bas-relief depth so faces emerge volumetrically in 3D space.
+ * High-Fidelity 3D Portrait & Logo Particle Engine:
+ * - For uploaded photos/portraits/logos (mode === 'image'):
+ *   Uses a 1:1 structured pixel grid (e.g. ~160x160 for 26K, ~200x200 for 40K) with ZERO clumping
+ *   and ZERO random jitter so eyes, pupils, eyebrows, nose, and lips stay photo-recognizable!
+ *   Encodes pixel luminance into meta.y for halftone size modulation so dark facial features
+ *   remain sharp and dark while lit skin & catchlights glow cleanly without Bloom washout.
+ * - For text slogans (mode === 'text'):
+ *   Samples crisp high-contrast glowing 3D typography.
  */
 export async function generateBrandParticles(
   brand: BrandAssetConfig,
@@ -162,166 +165,171 @@ export async function generateBrandParticles(
   const colors = new Float32Array(count * 3);
   const meta = new Float32Array(count * 3);
 
-  const canvas = document.createElement('canvas');
-  let width = 560;
-  let height = 320;
-  let isImageMode = false;
-
+  // -------------------------------------------------------------------------
+  // PATH A: 1:1 Structured Grid High-Precision Portrait / Logo Sampler
+  // -------------------------------------------------------------------------
   if (brand.mode === 'image' && brand.imageDataUrl) {
     try {
       const img = await loadImage(brand.imageDataUrl);
-      // Preserve exact portrait/logo aspect ratio at high resolution for crisp facial detail
-      const maxDim = 460;
-      const scale = Math.min(maxDim / Math.max(1, img.width), maxDim / Math.max(1, img.height));
-      width = Math.max(64, Math.round(img.width * scale));
-      height = Math.max(64, Math.round(img.height * scale));
-      canvas.width = width;
-      canvas.height = height;
+      const aspect = Math.max(0.4, Math.min(2.6, img.width / Math.max(1, img.height)));
+
+      // Compute exact grid dimensions (cols * rows <= count) matching image aspect ratio
+      const cols = Math.max(32, Math.floor(Math.sqrt(count * aspect)));
+      const rows = Math.max(32, Math.floor(count / cols));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = cols;
+      canvas.height = rows;
       const ctx = canvas.getContext('2d');
       if (!ctx) return { positions, colors, meta };
-      ctx.clearRect(0, 0, width, height);
-      ctx.drawImage(img, 0, 0, width, height);
-      isImageMode = true;
+
+      ctx.clearRect(0, 0, cols, rows);
+      ctx.drawImage(img, 0, 0, cols, rows);
+      const data = ctx.getImageData(0, 0, cols, rows).data;
+
+      // Detect whether image has transparency (cutout PNG) or is an opaque portrait photo (JPG)
+      let transparentPixels = 0;
+      const totalGrid = cols * rows;
+      for (let i = 0; i < totalGrid; i++) {
+        if (data[i * 4 + 3] < 40) transparentPixels++;
+      }
+      const hasTransparency = transparentPixels > totalGrid * 0.05;
+
+      // Fit portrait cleanly in center stage
+      const worldW = aspect >= 1 ? 13.6 : 10.6 * aspect;
+      const worldH = worldW / aspect;
+      const relief = Math.max(0.2, Math.min(2.0, brand.depthRelief || 1.1));
+
+      let outIdx = 0;
+      for (let r = 0; r < rows && outIdx < count; r++) {
+        const vNorm = r / Math.max(1, rows - 1); // 0 top .. 1 bottom
+        const wy = (0.5 - vNorm) * worldH;
+        const ny = (vNorm - 0.5) * 2;
+
+        for (let c = 0; c < cols && outIdx < count; c++) {
+          const uNorm = c / Math.max(1, cols - 1);
+          const wx = (uNorm - 0.5) * worldW;
+          const nx = (uNorm - 0.5) * 2;
+
+          const p4 = (r * cols + c) * 4;
+          const a = data[p4 + 3] / 255;
+          const red = data[p4] / 255;
+          const green = data[p4 + 1] / 255;
+          const blue = data[p4 + 2] / 255;
+
+          const lum = red * 0.299 + green * 0.587 + blue * 0.114;
+
+          // Gentle oval vignette only at far corners of opaque photos so subject blends seamlessly
+          let edgeFade = a;
+          if (!hasTransparency) {
+            const ovalDist = Math.hypot(nx * 0.92, ny * 0.92);
+            edgeFade = Math.max(0, Math.min(1, 1 - Math.max(0, ovalDist - 0.82) * 3.8));
+          }
+
+          if (edgeFade < 0.04) {
+            // Hide unused/transparent pixel far behind camera with zero brightness
+            positions[outIdx * 3] = wx;
+            positions[outIdx * 3 + 1] = wy;
+            positions[outIdx * 3 + 2] = -40;
+            colors[outIdx * 3] = 0;
+            colors[outIdx * 3 + 1] = 0;
+            colors[outIdx * 3 + 2] = 0;
+            meta[outIdx * 3] = 2.0;
+            meta[outIdx * 3 + 1] = 0.0;
+            meta[outIdx * 3 + 2] = (outIdx % 997) / 997;
+            outIdx++;
+            continue;
+          }
+
+          // Smooth luminance-driven 3D bas-relief (nose, forehead, cheeks rise forward cleanly)
+          const wz = (lum - 0.45) * relief * 1.45;
+
+          positions[outIdx * 3] = wx;
+          positions[outIdx * 3 + 1] = wy;
+          positions[outIdx * 3 + 2] = wz;
+
+          // True photographic RGB kept strictly below Bloom threshold (0.68) so facial contrast stays razor-sharp!
+          const exposure = 0.62 * edgeFade;
+          colors[outIdx * 3] = red * exposure;
+          colors[outIdx * 3 + 1] = green * exposure;
+          colors[outIdx * 3 + 2] = blue * exposure;
+
+          // meta.x = 2.0 (portrait mode flag), meta.y = pixel luminance * edgeFade (drives halftone dot size!)
+          meta[outIdx * 3] = 2.0;
+          meta[outIdx * 3 + 1] = lum * edgeFade;
+          meta[outIdx * 3 + 2] = ((r * 31 + c * 17) % 1000) / 1000;
+          outIdx++;
+        }
+      }
+
+      // Park any leftover particles cleanly invisible
+      while (outIdx < count) {
+        positions[outIdx * 3] = 0;
+        positions[outIdx * 3 + 1] = 0;
+        positions[outIdx * 3 + 2] = -40;
+        colors[outIdx * 3] = 0;
+        colors[outIdx * 3 + 1] = 0;
+        colors[outIdx * 3 + 2] = 0;
+        meta[outIdx * 3] = 2.0;
+        meta[outIdx * 3 + 1] = 0.0;
+        meta[outIdx * 3 + 2] = Math.random();
+        outIdx++;
+      }
+
+      return { positions, colors, meta };
     } catch {
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return { positions, colors, meta };
-      drawTextToCanvas(ctx, width, height, brand.title || '星尘万象', brand.subtitle);
+      // Fall through to text mode if image fails to load
     }
-  } else {
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return { positions, colors, meta };
-    drawTextToCanvas(ctx, width, height, brand.title || '星尘万象', brand.subtitle);
   }
 
+  // -------------------------------------------------------------------------
+  // PATH B: Crisp 3D Typography Slogan Sampler
+  // -------------------------------------------------------------------------
+  const width = 560;
+  const height = 280;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
   const ctx = canvas.getContext('2d');
   if (!ctx) return { positions, colors, meta };
+
+  ctx.clearRect(0, 0, width, height);
+  drawTextToCanvas(ctx, width, height, brand.title || '星尘万象', brand.subtitle);
   const imgData = ctx.getImageData(0, 0, width, height).data;
-  const totalPixels = width * height;
 
-  // 1. Precompute luminance & alpha, and detect whether image has transparency
-  const lum = new Float32Array(totalPixels);
-  const alpha = new Float32Array(totalPixels);
-  let transparentCount = 0;
-
-  for (let i = 0; i < totalPixels; i++) {
-    const p4 = i * 4;
-    const a = imgData[p4 + 3] / 255;
-    alpha[i] = a;
-    if (a < 0.25) transparentCount++;
-    lum[i] = (imgData[p4] * 0.299 + imgData[p4 + 1] * 0.587 + imgData[p4 + 2] * 0.114) / 255;
-  }
-
-  const hasTransparency = transparentCount > totalPixels * 0.04;
-
-  // Sample average 4-corner color for opaque portrait background removal
-  let bgR = 0;
-  let bgG = 0;
-  let bgB = 0;
-  if (isImageMode && !hasTransparency) {
-    const corners = [
-      0,
-      width - 1,
-      (height - 1) * width,
-      height * width - 1,
-      Math.floor(width * 0.5),
-    ];
-    for (const cIdx of corners) {
-      bgR += imgData[cIdx * 4] / 255;
-      bgG += imgData[cIdx * 4 + 1] / 255;
-      bgB += imgData[cIdx * 4 + 2] / 255;
-    }
-    bgR /= corners.length;
-    bgG /= corners.length;
-    bgB /= corners.length;
-  }
-
-  // 2. 3x3 Sobel Edge & Importance Weight Map (concentrates particles on eyes, brows, nose, lips!)
-  const weights = new Float32Array(totalPixels);
-  const edges = new Float32Array(totalPixels);
-  let totalWeight = 0;
+  const edgePixels: number[] = [];
+  const fillPixels: number[] = [];
   let minX = width;
   let maxX = 0;
   let minY = height;
   let maxY = 0;
 
-  for (let y = 1; y < height - 1; y++) {
-    const ny = (y / height - 0.5) * 2;
-    for (let x = 1; x < width - 1; x++) {
+  for (let y = 2; y < height - 2; y += 2) {
+    for (let x = 2; x < width - 2; x += 2) {
       const idx = y * width + x;
-      const a = alpha[idx];
-      if (a < 0.2) continue;
+      if (imgData[idx * 4 + 3] < 55) continue;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
 
-      // 3x3 Sobel operator on luminance
-      const tl = lum[idx - width - 1];
-      const tc = lum[idx - width];
-      const tr = lum[idx - width + 1];
-      const ml = lum[idx - 1];
-      const mr = lum[idx + 1];
-      const bl = lum[idx + width - 1];
-      const bc = lum[idx + width];
-      const br = lum[idx + width + 1];
-
-      const gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
-      const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
-      const grad = Math.min(1, Math.hypot(gx, gy) * 0.9);
-      edges[idx] = grad;
-
-      let w = 0;
-      if (isImageMode) {
-        let mask = a;
-        if (!hasTransparency) {
-          const p4 = idx * 4;
-          const dr = imgData[p4] / 255 - bgR;
-          const dg = imgData[p4 + 1] / 255 - bgG;
-          const db = imgData[p4 + 2] / 255 - bgB;
-          const bgDist = Math.hypot(dr, dg, db);
-          const nx = (x / width - 0.5) * 2;
-          const ovalDist = Math.hypot(nx * 0.92, ny * 0.88);
-
-          // Softly suppress flat corner background while preserving center subject
-          const bgSuppress = bgDist < 0.14 && grad < 0.08 ? 0.06 : 1.0;
-          const ovalFade = Math.max(0, 1 - Math.max(0, ovalDist - 0.72) * 2.4);
-          mask = bgSuppress * ovalFade;
-        }
-        if (mask < 0.05) continue;
-
-        // Strong feature importance: facial edges (eyes/nose/lips/hair) get ~4.5x denser particles!
-        const lVal = lum[idx];
-        w = mask * (0.12 + Math.pow(grad, 0.82) * 4.8 + lVal * 0.58);
-      } else {
-        // Crisp text mode: highlight edges + solid fill
-        const isEdge =
-          alpha[idx - 1] < 0.2 ||
-          alpha[idx + 1] < 0.2 ||
-          alpha[idx - width] < 0.2 ||
-          alpha[idx + width] < 0.2;
-        edges[idx] = isEdge ? 1.0 : 0.0;
-        w = isEdge ? 3.2 : 1.0;
-      }
-
-      if (w > 0.001) {
-        weights[idx] = w;
-        totalWeight += w;
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
+      const isEdge =
+        imgData[(idx - 2) * 4 + 3] < 45 ||
+        imgData[(idx + 2) * 4 + 3] < 45 ||
+        imgData[(idx - width * 2) * 4 + 3] < 45 ||
+        imgData[(idx + width * 2) * 4 + 3] < 45;
+      if (isEdge) edgePixels.push(idx);
+      else fillPixels.push(idx);
     }
   }
 
-  if (totalWeight <= 0) {
+  if (edgePixels.length === 0 && fillPixels.length === 0) {
     const c1 = new THREE.Color(brand.primaryColor);
     for (let i = 0; i < count; i++) {
       const ang = (i / count) * Math.PI * 2;
-      const r = 4.2 + (Math.random() - 0.5) * 0.5;
-      positions[i * 3] = Math.cos(ang) * r;
-      positions[i * 3 + 1] = Math.sin(ang) * r;
-      positions[i * 3 + 2] = (Math.random() - 0.5) * 0.6;
+      positions[i * 3] = Math.cos(ang) * 4.2;
+      positions[i * 3 + 1] = Math.sin(ang) * 4.2;
+      positions[i * 3 + 2] = 0;
       colors[i * 3] = c1.r;
       colors[i * 3 + 1] = c1.g;
       colors[i * 3 + 2] = c1.b;
@@ -332,91 +340,46 @@ export async function generateBrandParticles(
     return { positions, colors, meta };
   }
 
-  // 3. Build compact CDF of active weighted pixels for O(log N) exact importance sampling
-  const activeIndices: number[] = [];
-  const cdf: number[] = [];
-  let running = 0;
-  for (let i = 0; i < totalPixels; i++) {
-    if (weights[i] > 0) {
-      running += weights[i];
-      activeIndices.push(i);
-      cdf.push(running);
-    }
-  }
-
   const spanX = Math.max(1, maxX - minX);
   const spanY = Math.max(1, maxY - minY);
   const centerX = (minX + maxX) * 0.5;
   const centerY = (minY + maxY) * 0.5;
-
-  // Frame portrait/logo generously on stage
-  const worldScale = Math.min(13.8 / spanX, 9.6 / spanY);
+  const worldScale = Math.min(14.2 / spanX, 8.2 / spanY);
   const relief = Math.max(0.3, Math.min(2.2, brand.depthRelief || 1.15));
 
   const primaryCol = new THREE.Color(brand.primaryColor);
   const accentCol = new THREE.Color(brand.accentColor);
   const tmpCol = new THREE.Color();
+  const edgeQuota = edgePixels.length > 0 ? Math.floor(count * 0.34) : 0;
 
   for (let i = 0; i < count; i++) {
-    // Stratified + random CDF binary search for silky even facial coverage
-    const target = ((i + Math.random()) / count) * running;
-    let lo = 0;
-    let hi = cdf.length - 1;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (cdf[mid] < target) lo = mid + 1;
-      else hi = mid;
-    }
-
-    const pixIdx = activeIndices[lo];
+    const isEdgeSlot = i < edgeQuota && edgePixels.length > 0;
+    const pool = isEdgeSlot ? edgePixels : fillPixels.length > 0 ? fillPixels : edgePixels;
+    const pixIdx = pool[Math.floor(Math.random() * pool.length)];
     const px = pixIdx % width;
     const py = (pixIdx - px) / width;
-    const edgeVal = edges[pixIdx];
-    const lVal = lum[pixIdx];
 
-    // Tighter sub-pixel precision on facial feature lines (eyes/lips/brows) so features stay razor-sharp!
-    const jitter = edgeVal > 0.25 ? 0.28 : 0.65;
+    const jitter = isEdgeSlot ? 0.4 : 1.0;
     const wx = (px - centerX + (Math.random() - 0.5) * jitter) * worldScale;
     const wy = -(py - centerY + (Math.random() - 0.5) * jitter) * worldScale;
-
-    let wz = 0;
-    if (isImageMode) {
-      // Luminance-driven 3D bas-relief: bright forehead/nose/cheeks protrude forward cleanly!
-      wz = (lVal - 0.44) * relief * 1.35 + edgeVal * 0.14 + (Math.random() - 0.5) * 0.08;
-    } else {
-      const nx = (px - centerX) / (spanX * 0.5 + 1);
-      const ny = (py - centerY) / (spanY * 0.5 + 1);
-      const radial = Math.min(1, Math.hypot(nx, ny));
-      wz = (1 - radial * 0.45) * relief * 0.45 + (Math.random() - 0.5) * relief * 0.65;
-    }
+    const nx = (px - centerX) / (spanX * 0.5 + 1);
+    const ny = (py - centerY) / (spanY * 0.5 + 1);
+    const radial = Math.min(1, Math.hypot(nx, ny));
+    const wz = (1 - radial * 0.45) * relief * 0.45 + (Math.random() - 0.5) * relief * 0.65;
 
     positions[i * 3] = wx;
     positions[i * 3 + 1] = wy;
     positions[i * 3 + 2] = wz;
 
-    if (isImageMode) {
-      // True portrait color fidelity with balanced glow so skin tones & dark eyes stay legible
-      const p4 = pixIdx * 4;
-      const r = imgData[p4] / 255;
-      const g = imgData[p4 + 1] / 255;
-      const b = imgData[p4 + 2] / 255;
-      const lift = edgeVal > 0.28 ? 0.12 : 0.05;
-      colors[i * 3] = Math.min(1, Math.pow(r, 0.92) * 0.95 + lift);
-      colors[i * 3 + 1] = Math.min(1, Math.pow(g, 0.92) * 0.95 + lift);
-      colors[i * 3 + 2] = Math.min(1, Math.pow(b, 0.92) * 0.95 + lift);
-    } else {
-      const nx = (px - centerX) / (spanX * 0.5 + 1);
-      const gradT = Math.min(1, Math.max(0, (nx + 1) * 0.5 + (Math.random() - 0.5) * 0.1));
-      tmpCol.copy(primaryCol).lerp(accentCol, gradT);
-      if (edgeVal > 0.5) tmpCol.lerp(new THREE.Color('#ffffff'), 0.3);
-      colors[i * 3] = tmpCol.r;
-      colors[i * 3 + 1] = tmpCol.g;
-      colors[i * 3 + 2] = tmpCol.b;
-    }
+    const gradT = Math.min(1, Math.max(0, (nx + 1) * 0.5 + (Math.random() - 0.5) * 0.1));
+    tmpCol.copy(primaryCol).lerp(accentCol, gradT);
+    if (isEdgeSlot) tmpCol.lerp(new THREE.Color('#ffffff'), 0.3);
+    colors[i * 3] = tmpCol.r;
+    colors[i * 3 + 1] = tmpCol.g;
+    colors[i * 3 + 2] = tmpCol.b;
 
-    // meta.x = 2.0 signals fine portrait particle sizing in vertex shader
-    meta[i * 3] = isImageMode ? 2.0 : edgeVal > 0.5 ? 1.0 : 0.0;
-    meta[i * 3 + 1] = edgeVal;
+    meta[i * 3] = isEdgeSlot ? 1.0 : 0.0;
+    meta[i * 3 + 1] = radial;
     meta[i * 3 + 2] = Math.random();
   }
 

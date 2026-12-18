@@ -124,7 +124,12 @@ const VERTEX_SHADER = /* glsl */ `
       return p;
     }
 
-    // 6: Brand Signature Logo/Text — holographic breathing wave + radiant rim shimmer
+    // 6: Brand Signature Logo/Portrait — gentle holographic breath (zero distortion on faces!)
+    if (m.x > 1.5) {
+      // Portrait grid: ultra-subtle slow breathing only so facial geometry stays 100% crisp
+      p.z += sin(time * 1.1 + p.x * 0.2) * 0.06;
+      return p;
+    }
     float wave = sin(time * 1.6 + p.x * 0.38) * 0.16;
     p.z += wave + (m.x > 0.5 ? sin(time * 2.6 + m.z * 12.0) * 0.06 : 0.0);
     p.y += cos(time * 1.1 + p.x * 0.22) * 0.05;
@@ -161,21 +166,26 @@ const VERTEX_SHADER = /* glsl */ `
       uTintMix
     );
 
-    float twinkle = 0.78 + 0.36 * sin(uTime * (2.2 + aToMeta.z * 3.6) + aToMeta.z * 31.415);
+    bool isPortrait = (uToShape > 5.5 && aToMeta.x > 1.5);
+    float twinkle = isPortrait
+      ? mix(1.0, 0.94 + 0.08 * sin(uTime * 1.8 + aToMeta.z * 25.0), t)
+      : 0.78 + 0.36 * sin(uTime * (2.2 + aToMeta.z * 3.6) + aToMeta.z * 31.415);
+
     vColor = tinted * (twinkle + mid * 0.38);
-    vAlpha = 0.84 + 0.16 * twinkle;
-    // Highlight particles (top 22% seed + rim edges) render crisp 4-point celestial star glint
-    vGlint = step(0.78, aToMeta.z) * (0.65 + 0.35 * twinkle);
+    // For portraits, hide zero-alpha parked particles cleanly and avoid harsh star glints over eyes/skin
+    vAlpha = isPortrait ? (aToMeta.y > 0.01 ? 0.92 : 0.0) : (0.84 + 0.16 * twinkle);
+    vGlint = isPortrait ? 0.0 : step(0.78, aToMeta.z) * (0.65 + 0.35 * twinkle);
 
     vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
     gl_Position = projectionMatrix * mvPosition;
 
     float heartBoost = (uToShape > 1.5 && uToShape < 2.5) ? (1.0 + t * 0.34) : 1.0;
-    // Fine portrait precision: tighten particle radius on uploaded photos/faces (aToMeta.x > 1.5)
-    // so eyes, brows, nose & lips stay razor-sharp without additive over-blur!
-    float portraitPrecision = (uToShape > 5.5 && aToMeta.x > 1.5) ? mix(1.0, 0.66, t) : 1.0;
-    float sizeBase = mix(0.82, 1.45, aToMeta.z) * (1.0 + mid * 0.36 + vGlint * 0.25) * heartBoost * portraitPrecision;
-    gl_PointSize = clamp((sizeBase * uPointScale) / max(1.0, -mvPosition.z), 1.5, 32.0);
+    // Halftone portrait dot sizing: bright skin/highlights = crisp dot, dark pupils/brows = tiny dot!
+    float portraitDot = mix(0.28, 1.08, clamp(aToMeta.y, 0.0, 1.0));
+    float sizeBase = isPortrait
+      ? mix(mix(0.82, 1.45, aToMeta.z), portraitDot * 1.15, t) * (1.0 + mid * 0.3)
+      : mix(0.82, 1.45, aToMeta.z) * (1.0 + mid * 0.36 + vGlint * 0.25) * heartBoost;
+    gl_PointSize = clamp((sizeBase * uPointScale) / max(1.0, -mvPosition.z), 1.4, 32.0);
   }
 `;
 
@@ -185,6 +195,7 @@ const FRAGMENT_SHADER = /* glsl */ `
   varying float vGlint;
 
   void main() {
+    if (vAlpha < 0.01) discard;
     vec2 uv = gl_PointCoord - vec2(0.5);
     float d = length(uv);
     if (d > 0.5) discard;
