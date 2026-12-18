@@ -360,9 +360,9 @@ export function StudioSidebar({
               ) : (
                 <UploadIcon size={24} />
               )}
-              <div className="studio-dropzone-title">拖入客户 Logo（PNG / SVG）自动设计</div>
+              <div className="studio-dropzone-title">拖入人像照片或客户 Logo（JPG / PNG / SVG）</div>
               <div className="studio-dropzone-sub">
-                自动提取主色、匹配光晕并生成 3D 浮雕粒子
+                Sobel 五官边缘高精度采样 + 智能去底 + 明暗 3D 立体浮雕
               </div>
             </div>
 

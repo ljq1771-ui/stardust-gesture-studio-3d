@@ -171,8 +171,11 @@ const VERTEX_SHADER = /* glsl */ `
     gl_Position = projectionMatrix * mvPosition;
 
     float heartBoost = (uToShape > 1.5 && uToShape < 2.5) ? (1.0 + t * 0.34) : 1.0;
-    float sizeBase = mix(0.82, 1.45, aToMeta.z) * (1.0 + mid * 0.36 + vGlint * 0.25) * heartBoost;
-    gl_PointSize = clamp((sizeBase * uPointScale) / max(1.0, -mvPosition.z), 1.6, 32.0);
+    // Fine portrait precision: tighten particle radius on uploaded photos/faces (aToMeta.x > 1.5)
+    // so eyes, brows, nose & lips stay razor-sharp without additive over-blur!
+    float portraitPrecision = (uToShape > 5.5 && aToMeta.x > 1.5) ? mix(1.0, 0.66, t) : 1.0;
+    float sizeBase = mix(0.82, 1.45, aToMeta.z) * (1.0 + mid * 0.36 + vGlint * 0.25) * heartBoost * portraitPrecision;
+    gl_PointSize = clamp((sizeBase * uPointScale) / max(1.0, -mvPosition.z), 1.5, 32.0);
   }
 `;
 

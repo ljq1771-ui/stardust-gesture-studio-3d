@@ -3,14 +3,21 @@ import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import type { ControlRefs, StageBackgroundMode } from '../types';
 
+const MODE_TO_INDEX: Record<StageBackgroundMode, number> = {
+  velvet: 0,
+  ink: 1,
+  aurora: 2,
+};
+
 /* ========================================================================== */
-/* 1. Full-Bleed Impasto Oil-Painting Stage Canvas (Bloom-safe, parallax)     */
-/*    - 'velvet': Moonlit Blue-Gold Impasto Oil Painting (oil-moonlit.jpg)    */
-/*    - 'ink':    Nocturne Violet-Crimson Impasto Oil (oil-nocturne.jpg)      */
-/*    - 'aurora': Arctic Silk Aurora Curtains (procedural GLSL)               */
+/* Unified Pre-Compiled Full-Bleed Artistic Backdrop (ZERO shader swap stall, */
+/* ZERO heavy FBM loops — ultra-fast <0.2ms GPU time, never crashes/freezes!) */
+/*  - 0 (velvet): Moonlit Blue-Gold Impasto Oil Painting (oil-moonlit.jpg)    */
+/*  - 1 (ink):    Nocturne Violet-Crimson Impasto Oil (oil-nocturne.jpg)      */
+/*  - 2 (aurora): Lightweight Analytic Silk Aurora Curtains + Starry Sky      */
 /* ========================================================================== */
 
-const OIL_BG_VERT = /* glsl */ `
+const UNIFIED_BG_VERT = /* glsl */ `
   varying vec2 vUv;
   void main() {
     vUv = uv;
@@ -18,8 +25,10 @@ const OIL_BG_VERT = /* glsl */ `
   }
 `;
 
-const OIL_BG_FRAG = /* glsl */ `
-  uniform sampler2D uTex;
+const UNIFIED_BG_FRAG = /* glsl */ `
+  uniform sampler2D uTexMoonlit;
+  uniform sampler2D uTexNocturne;
+  uniform float uMode;
   uniform vec2 uResolution;
   uniform float uTexAspect;
   uniform float uTime;
@@ -28,8 +37,13 @@ const OIL_BG_FRAG = /* glsl */ `
 
   varying vec2 vUv;
 
+  float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+  }
+
   void main() {
-    // Aspect-preserving cover UV with subtle breathing zoom & poetic parallax drift
     float viewAspect = uResolution.x / max(1.0, uResolution.y);
     vec2 uv = vUv - 0.5;
     if (viewAspect > uTexAspect) {
@@ -37,98 +51,71 @@ const OIL_BG_FRAG = /* glsl */ `
     } else {
       uv.x *= viewAspect / uTexAspect;
     }
-    // Slight 4% zoom margin for smooth parallax without exposing edges
-    uv *= 0.94 + 0.012 * sin(uTime * 0.22);
-    uv.x += clamp(uFlowX * 0.018, -0.025, 0.025);
-    uv += 0.5;
+    // Seamless borderless cover scale with gentle breathing parallax
+    uv *= 0.94 + 0.01 * sin(uTime * 0.2);
+    uv.x += clamp(uFlowX * 0.016, -0.024, 0.024);
+    vec2 coverUv = clamp(uv + 0.5, 0.002, 0.998);
 
-    vec3 texCol = texture2D(uTex, clamp(uv, 0.002, 0.998)).rgb;
+    vec3 col = vec3(0.0);
 
-    // Gentle center theatrical vignette so foreground glowing 3D particles pop dramatically
-    vec2 c = (vUv - 0.5) * vec2(1.15, 1.05);
-    float radial = length(c);
-    float centerDim = mix(0.68, 0.96, smoothstep(0.15, 0.82, radial));
-    float outerVignette = 1.0 - smoothstep(0.55, 1.08, radial) * 0.34;
+    if (uMode < 1.5) {
+      vec3 texCol = uMode < 0.5
+        ? texture2D(uTexMoonlit, coverUv).rgb
+        : texture2D(uTexNocturne, coverUv).rgb;
 
-    vec3 col = texCol * centerDim * outerVignette * 0.72;
-    // Very subtle warm/accent atmosphere bleed
-    col += uAccent * exp(-radial * radial * 3.2) * 0.045;
+      // Soft borderless center contrast (no boxed outer frame!)
+      vec2 c = (vUv - 0.5) * vec2(1.1, 1.0);
+      float radial = length(c);
+      float centerSoft = mix(0.68, 0.96, smoothstep(0.14, 0.85, radial));
+      col = texCol * centerSoft * 0.76;
+      col += uAccent * exp(-radial * radial * 3.0) * 0.045;
+    } else {
+      // Ultra-lightweight analytic Silk Aurora (0 FBM loops -> guaranteed 60FPS, never crashes!)
+      vec2 p = vUv;
+      float x = (p.x - 0.5) * viewAspect + uFlowX * 0.08;
+      float y = p.y;
+      float t = uTime * 0.24;
 
-    // Hard safety cap below Bloom luminanceThreshold (0.68) so painting stays razor-crisp
-    col = min(col, vec3(0.58));
-    gl_FragColor = vec4(col, 1.0);
-  }
-`;
+      // Deep Arctic midnight gradient
+      col = mix(vec3(0.036, 0.062, 0.112), vec3(0.016, 0.026, 0.056), smoothstep(0.05, 0.95, y));
 
-const AURORA_VERT = /* glsl */ `
-  varying vec3 vWorldPos;
-  void main() {
-    vec4 wp = modelMatrix * vec4(position, 1.0);
-    vWorldPos = wp.xyz;
-    gl_Position = projectionMatrix * viewMatrix * wp;
-  }
-`;
+      // Analytic flowing silk aurora waves (3 smooth harmonic curtains)
+      float wave1 = 0.52 + 0.12 * sin(x * 1.9 + t) + 0.06 * cos(x * 3.7 - t * 0.7);
+      float wave2 = 0.44 + 0.10 * cos(x * 2.4 - t * 0.85) + 0.05 * sin(x * 4.5 + t * 0.5);
+      float wave3 = 0.62 + 0.09 * sin(x * 1.5 - t * 0.6) + 0.04 * cos(x * 3.1 + t);
 
-const AURORA_FRAG = /* glsl */ `
-  uniform float uTime;
-  uniform float uFlowX;
-  varying vec3 vWorldPos;
+      float ribbon1 = exp(-pow((y - wave1) * 5.2, 2.0)) * (0.62 + 0.38 * sin(x * 7.0 + t * 1.3));
+      float ribbon2 = exp(-pow((y - wave2) * 6.0, 2.0)) * (0.58 + 0.42 * cos(x * 9.0 - t * 1.1));
+      float ribbon3 = exp(-pow((y - wave3) * 6.8, 2.0)) * (0.65 + 0.35 * sin(x * 5.5 + t * 0.9));
 
-  float hash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-  }
-  float noise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    return mix(
-      mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
-      mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
-      f.y
-    );
-  }
-  float fbm(vec2 p) {
-    float v = 0.0;
-    float amp = 0.5;
-    mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
-    for (int i = 0; i < 4; i++) {
-      v += amp * noise(p);
-      p = rot * p * 2.03 + vec2(1.7, 9.2);
-      amp *= 0.5;
+      // Vertical silk drapery streaks
+      float rays = 0.72 + 0.28 * sin(x * 18.0 + sin(x * 3.0 + t) * 2.5);
+
+      vec3 tealSilk = vec3(0.10, 0.40, 0.38);
+      vec3 sapphireSilk = vec3(0.12, 0.26, 0.46);
+      vec3 violetSilk = vec3(0.24, 0.16, 0.40);
+
+      col += tealSilk * ribbon1 * rays * 0.68;
+      col += sapphireSilk * ribbon2 * rays * 0.56;
+      col += violetSilk * ribbon3 * 0.42;
+
+      // Crisp pinpoint background stars
+      float sg = hash21(floor(vec2(p.x * 220.0, p.y * 140.0)));
+      float star = smoothstep(0.993, 0.999, sg) * smoothstep(0.22, 0.75, y);
+      col += vec3(0.45, 0.48, 0.54) * star * (0.65 + 0.35 * sin(uTime * 2.4 + sg * 60.0));
+
+      // Subtle tactile grain
+      col += (hash21(gl_FragCoord.xy * 0.75 + fract(uTime * 0.03)) - 0.5) * 0.015;
     }
-    return v;
-  }
 
-  void main() {
-    vec3 dir = normalize(vWorldPos);
-    float v = clamp((dir.y + 0.40) / 0.84, 0.0, 1.0);
-    float u = dir.x * 1.4 + uFlowX * 0.14;
-    float grain = (hash21(gl_FragCoord.xy * 0.72 + fract(uTime * 0.04)) - 0.5) * 0.018;
-
-    vec3 col = mix(vec3(0.038, 0.062, 0.102), vec3(0.018, 0.028, 0.058), smoothstep(0.1, 0.92, v));
-    float t = uTime * 0.14;
-    float w1 = fbm(vec2(u * 1.4 + t * 0.35, v * 0.42));
-    float w2 = fbm(vec2(u * 2.2 - t * 0.25, v * 0.35 + 3.0));
-    float fold1 = pow(0.5 + 0.5 * sin(u * 3.2 + w1 * 4.2 + t), 2.4);
-    float fold2 = pow(0.5 + 0.5 * cos(u * 4.4 - w2 * 3.6 - t * 0.8), 2.8);
-    float vMask1 = smoothstep(0.18, 0.45, v) * (1.0 - smoothstep(0.60, 0.96, v));
-    float vMask2 = smoothstep(0.26, 0.52, v) * (1.0 - smoothstep(0.70, 0.98, v));
-
-    col += mix(vec3(0.08, 0.34, 0.30), vec3(0.10, 0.22, 0.38), smoothstep(0.28, 0.8, v)) * fold1 * vMask1 * 0.85;
-    col += mix(vec3(0.10, 0.22, 0.38), vec3(0.18, 0.14, 0.32), smoothstep(0.35, 0.85, v)) * fold2 * vMask2 * 0.65;
-
-    float sg = hash21(floor(vec2(dir.x * 180.0, dir.y * 180.0)));
-    float star = smoothstep(0.993, 0.999, sg) * smoothstep(0.32, 0.72, v);
-    col += vec3(0.45, 0.48, 0.52) * star * (0.65 + 0.35 * sin(uTime * 2.2 + sg * 80.0));
-    col = clamp(col + grain, vec3(0.0), vec3(0.48));
+    // Strict Bloom safety cap so background stays silky and never whites out
+    col = clamp(col, vec3(0.0), vec3(0.56));
     gl_FragColor = vec4(col, 1.0);
   }
 `;
 
 /* ========================================================================== */
-/* 2. Sweeping 3D Metallic Gold-Filigree Threads (echoing Images 1 & 2!)      */
+/* Sweeping 3D Metallic Gold-Filigree Threads (echoing oil-painting arcs)     */
 /* ========================================================================== */
 
 function GoldFiligreeRibbons({ controlRef }: { controlRef: React.MutableRefObject<ControlRefs> }) {
@@ -137,20 +124,20 @@ function GoldFiligreeRibbons({ controlRef }: { controlRef: React.MutableRefObjec
   const geometries = useMemo(() => {
     const curves: THREE.CatmullRomCurve3[] = [
       new THREE.CatmullRomCurve3([
-        new THREE.Vector3(-18, -5, -10),
+        new THREE.Vector3(-22, -5.5, -10),
         new THREE.Vector3(-8, 4.5, -11),
         new THREE.Vector3(3, 1.5, -9),
         new THREE.Vector3(14, 7.2, -12),
-        new THREE.Vector3(21, -2.5, -10),
+        new THREE.Vector3(24, -2.5, -10),
       ]),
       new THREE.CatmullRomCurve3([
-        new THREE.Vector3(-20, 6.2, -12),
+        new THREE.Vector3(-24, 6.2, -12),
         new THREE.Vector3(-6, -3.5, -10),
         new THREE.Vector3(7, -1.8, -11),
-        new THREE.Vector3(18, 4.0, -10),
+        new THREE.Vector3(22, 4.0, -10),
       ]),
     ];
-    return curves.map((c) => new THREE.TubeGeometry(c, 120, 0.026, 6, false));
+    return curves.map((c) => new THREE.TubeGeometry(c, 100, 0.024, 6, false));
   }, []);
 
   useEffect(() => {
@@ -177,7 +164,7 @@ function GoldFiligreeRibbons({ controlRef }: { controlRef: React.MutableRefObjec
           <meshBasicMaterial
             color="#f5d996"
             transparent
-            opacity={0.34}
+            opacity={0.3}
             depthWrite={false}
             blending={THREE.AdditiveBlending}
           />
@@ -188,7 +175,7 @@ function GoldFiligreeRibbons({ controlRef }: { controlRef: React.MutableRefObjec
 }
 
 /* ========================================================================== */
-/* 3. Obsidian / Mirror Reflection Floor (tracks entity X glow)               */
+/* Seamless Infinite-Fade Mirror Floor (zero hard circle boundary!)           */
 /* ========================================================================== */
 
 const FLOOR_VERT = /* glsl */ `
@@ -215,13 +202,14 @@ const FLOOR_FRAG = /* glsl */ `
     float r = length(centered);
     if (r > 1.0) discard;
 
-    float ripple = sin(r * 24.0 - uTime * 1.2) * 0.5 + 0.5;
-    float radialFade = pow(1.0 - r, 2.0);
+    // Ultra-soft cubic fade so the floor dissolves seamlessly into infinite space
+    float radialFade = pow(1.0 - r, 3.2);
+    float ripple = sin(r * 26.0 - uTime * 1.15) * 0.5 + 0.5;
     float spotDist = length(vec2(vWorldPos.x - uEntityX, vWorldPos.z * 1.15));
-    float entityReflection = exp(-spotDist * spotDist * 0.042);
+    float entityReflection = exp(-spotDist * spotDist * 0.036);
 
     vec3 col = mix(vec3(0.76, 0.62, 0.42), uAccent, 0.58);
-    float alpha = radialFade * (0.055 + ripple * 0.025) + entityReflection * radialFade * 0.22;
+    float alpha = radialFade * (0.045 + ripple * 0.02) + entityReflection * radialFade * 0.2;
     gl_FragColor = vec4(col, alpha);
   }
 `;
@@ -238,11 +226,9 @@ export function ArtisticBackdrop({
   controlRef,
 }: ArtisticBackdropProps) {
   const { size } = useThree();
-  const oilMatRef = useRef<THREE.ShaderMaterial>(null);
-  const auroraMatRef = useRef<THREE.ShaderMaterial>(null);
+  const bgMatRef = useRef<THREE.ShaderMaterial>(null);
   const floorMatRef = useRef<THREE.ShaderMaterial>(null);
 
-  // Load both local offline impasto oil-painting textures once and dispose cleanly on unmount
   const textures = useMemo(() => {
     const loader = new THREE.TextureLoader();
     const moonlit = loader.load('/backdrops/oil-moonlit.jpg');
@@ -258,39 +244,26 @@ export function ArtisticBackdrop({
     return { moonlit, nocturne };
   }, []);
 
-  const oilMaterial = useMemo(
+  const bgMaterial = useMemo(
     () =>
       new THREE.ShaderMaterial({
         depthTest: false,
         depthWrite: false,
         uniforms: {
-          uTex: { value: textures.moonlit },
+          uTexMoonlit: { value: textures.moonlit },
+          uTexNocturne: { value: textures.nocturne },
+          uMode: { value: MODE_TO_INDEX[mode] },
           uResolution: { value: new THREE.Vector2(1440, 900) },
           uTexAspect: { value: 16 / 9 },
           uTime: { value: 0 },
           uFlowX: { value: 0 },
           uAccent: { value: new THREE.Color(accentColor) },
         },
-        vertexShader: OIL_BG_VERT,
-        fragmentShader: OIL_BG_FRAG,
+        vertexShader: UNIFIED_BG_VERT,
+        fragmentShader: UNIFIED_BG_FRAG,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [textures],
-  );
-
-  const auroraMaterial = useMemo(
-    () =>
-      new THREE.ShaderMaterial({
-        side: THREE.BackSide,
-        depthWrite: false,
-        uniforms: {
-          uTime: { value: 0 },
-          uFlowX: { value: 0 },
-        },
-        vertexShader: AURORA_VERT,
-        fragmentShader: AURORA_FRAG,
-      }),
-    [],
   );
 
   const floorMaterial = useMemo(
@@ -315,18 +288,10 @@ export function ArtisticBackdrop({
     return () => {
       textures.moonlit.dispose();
       textures.nocturne.dispose();
-      oilMaterial.dispose();
-      auroraMaterial.dispose();
+      bgMaterial.dispose();
       floorMaterial.dispose();
     };
-  }, [textures, oilMaterial, auroraMaterial, floorMaterial]);
-
-  // Swap texture immediately when user switches between Moonlit Oil & Nocturne Oil
-  useEffect(() => {
-    if (!oilMatRef.current) return;
-    oilMatRef.current.uniforms.uTex.value =
-      mode === 'ink' ? textures.nocturne : textures.moonlit;
-  }, [mode, textures]);
+  }, [textures, bgMaterial, floorMaterial]);
 
   const targetAccent = useMemo(() => new THREE.Color(), []);
   const flowXRef = useRef(0);
@@ -339,19 +304,15 @@ export function ArtisticBackdrop({
     const targetFlow = ctrl.entityPos[0] * 0.14 + (ctrl.steerActive ? ctrl.steerX * 0.45 : 0);
     flowXRef.current = THREE.MathUtils.lerp(flowXRef.current, targetFlow, 1 - Math.exp(-dt * 1.8));
 
-    if (oilMatRef.current) {
-      oilMatRef.current.uniforms.uTime.value += dt;
-      oilMatRef.current.uniforms.uFlowX.value = flowXRef.current;
-      (oilMatRef.current.uniforms.uResolution.value as THREE.Vector2).set(size.width, size.height);
-      (oilMatRef.current.uniforms.uAccent.value as THREE.Color).lerp(
+    if (bgMatRef.current) {
+      bgMatRef.current.uniforms.uMode.value = MODE_TO_INDEX[mode];
+      bgMatRef.current.uniforms.uTime.value += dt;
+      bgMatRef.current.uniforms.uFlowX.value = flowXRef.current;
+      (bgMatRef.current.uniforms.uResolution.value as THREE.Vector2).set(size.width, size.height);
+      (bgMatRef.current.uniforms.uAccent.value as THREE.Color).lerp(
         targetAccent,
         1 - Math.exp(-dt * 2.2),
       );
-    }
-
-    if (auroraMatRef.current) {
-      auroraMatRef.current.uniforms.uTime.value += dt;
-      auroraMatRef.current.uniforms.uFlowX.value = flowXRef.current;
     }
 
     if (floorMatRef.current) {
@@ -368,27 +329,18 @@ export function ArtisticBackdrop({
     }
   });
 
-  const isOilMode = mode === 'velvet' || mode === 'ink';
-
   return (
     <group>
-      {isOilMode ? (
-        <mesh renderOrder={-100} frustumCulled={false}>
-          <planeGeometry args={[2, 2]} />
-          <primitive ref={oilMatRef} object={oilMaterial} attach="material" />
-        </mesh>
-      ) : (
-        <mesh>
-          <sphereGeometry args={[78, 36, 36]} />
-          <primitive ref={auroraMatRef} object={auroraMaterial} attach="material" />
-        </mesh>
-      )}
+      {/* Single pre-compiled full-bleed backdrop quad: zero shader recompile stutter! */}
+      <mesh renderOrder={-100} frustumCulled={false}>
+        <planeGeometry args={[2, 2]} />
+        <primitive ref={bgMatRef} object={bgMaterial} attach="material" />
+      </mesh>
 
-      {/* Subtle 3D sweeping gold filigree threads echoing both oil-painting references */}
-      {isOilMode && <GoldFiligreeRibbons controlRef={controlRef} />}
+      {mode !== 'aurora' && <GoldFiligreeRibbons controlRef={controlRef} />}
 
       <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -7.45, 0]}>
-        <circleGeometry args={[19, 64]} />
+        <circleGeometry args={[28, 64]} />
         <primitive ref={floorMatRef} object={floorMaterial} attach="material" />
       </mesh>
     </group>

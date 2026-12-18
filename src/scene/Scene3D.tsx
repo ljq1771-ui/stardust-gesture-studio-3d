@@ -195,7 +195,7 @@ export function Scene3D({
           intensity={lowPerf ? 0.82 : 1.15}
           radius={0.72}
         />
-        <Vignette offset={0.28} darkness={0.58} />
+        <Vignette offset={0.34} darkness={0.28} />
       </EffectComposer>
     </Canvas>
   );
