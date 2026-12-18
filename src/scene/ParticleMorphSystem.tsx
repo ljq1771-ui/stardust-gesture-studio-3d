@@ -172,8 +172,10 @@ const VERTEX_SHADER = /* glsl */ `
       : 0.78 + 0.36 * sin(uTime * (2.2 + aToMeta.z * 3.6) + aToMeta.z * 31.415);
 
     vColor = tinted * (twinkle + mid * 0.38);
-    // For portraits, hide zero-alpha parked particles cleanly and avoid harsh star glints over eyes/skin
-    vAlpha = isPortrait ? (aToMeta.y > 0.01 ? 0.92 : 0.0) : (0.84 + 0.16 * twinkle);
+    // For portraits, soften additive stardust into a delicate aura once converged
+    // so the 65K NormalBlending HD PortraitCloud3D reveals razor-sharp dark pupils & lashes!
+    float portraitAuraFade = mix(0.92, 0.22, smoothstep(0.55, 1.0, t));
+    vAlpha = isPortrait ? (aToMeta.y > 0.01 ? portraitAuraFade : 0.0) : (0.84 + 0.16 * twinkle);
     vGlint = isPortrait ? 0.0 : step(0.78, aToMeta.z) * (0.65 + 0.35 * twinkle);
 
     vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);

@@ -5,6 +5,7 @@ import { EffectComposer, Bloom, Vignette } from '@react-three/postprocessing';
 import * as THREE from 'three';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import type {
+  BrandAssetConfig,
   ControlRefs,
   FireworkTrigger,
   QualityTier,
@@ -15,6 +16,7 @@ import type {
 import { QUALITY_PARTICLE_COUNTS, SHAPE_MAP } from '../config/shapes';
 import type { ShapeGeometryData } from './shapeGenerators';
 import { ParticleMorphSystem } from './ParticleMorphSystem';
+import { PortraitCloud3D } from './PortraitCloud3D';
 import { ArtisticBackdrop } from './ArtisticBackdrop';
 import {
   AmbientStardust,
@@ -94,6 +96,7 @@ interface Scene3DProps {
   themeConfig: ThemeConfig;
   backgroundMode: StageBackgroundMode;
   qualityTier: QualityTier;
+  brandConfig: BrandAssetConfig;
   brandShapeData: ShapeGeometryData | null;
   brandRevision: number;
   brandAccent: string;
@@ -108,6 +111,7 @@ export function Scene3D({
   themeConfig,
   backgroundMode,
   qualityTier,
+  brandConfig,
   brandShapeData,
   brandRevision,
   brandAccent,
@@ -174,6 +178,12 @@ export function Scene3D({
         particleCount={particleCount}
         brandShapeData={brandShapeData}
         brandRevision={brandRevision}
+        controlRef={controlRef}
+      />
+
+      <PortraitCloud3D
+        activeShape={activeShape}
+        brand={brandConfig}
         controlRef={controlRef}
       />
 

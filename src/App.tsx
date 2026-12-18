@@ -593,6 +593,7 @@ export function App() {
             themeConfig={resolvedTheme}
             backgroundMode={config.backgroundMode}
             qualityTier={config.qualityTier}
+            brandConfig={config.brand}
             brandShapeData={brandShapeData}
             brandRevision={brandRevision}
             brandAccent={config.brand.primaryColor}
