@@ -6,8 +6,83 @@ import type { ControlRefs, FireworkTrigger, ShapeId, ThemeConfig } from '../type
 import { SHAPE_MAP } from '../config/shapes';
 
 /* -------------------------------------------------------------------------- */
-/* 1. Tree-only Solid Decorations (fade & dissolve smoothly on shape change)  */
+/* Shared 16-Ray Starburst Diffraction Flare Shader (matches Reference Img 3) */
 /* -------------------------------------------------------------------------- */
+
+const STARBURST_VERT = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const STARBURST_FRAG = /* glsl */ `
+  uniform float uTime;
+  uniform float uOpacity;
+  uniform vec3 uColor;
+  varying vec2 vUv;
+
+  void main() {
+    vec2 p = (vUv - 0.5) * 2.0;
+    float r = length(p);
+    if (r > 1.0) discard;
+
+    float angle = atan(p.y, p.x);
+
+    // 16 razor-sharp golden diffraction spikes (alternating primary & secondary lengths)
+    float raysPrimary = pow(abs(cos(angle * 8.0 + uTime * 0.12)), 26.0);
+    float raysSecondary = pow(abs(cos(angle * 8.0 + 0.196 + uTime * 0.12)), 38.0) * 0.65;
+    float spikes = (raysPrimary + raysSecondary) * exp(-r * 2.35);
+
+    // Blazing white-hot starburst core + warm golden corona
+    float core = exp(-r * r * 42.0);
+    float corona = exp(-r * 3.8) * 0.55;
+
+    float intensity = (spikes * 1.45 + core * 1.85 + corona) * (1.0 - smoothstep(0.75, 1.0, r));
+    vec3 col = mix(uColor, vec3(1.0, 0.98, 0.9), clamp(core * 1.1, 0.0, 1.0));
+    gl_FragColor = vec4(col * 1.4, intensity * uOpacity);
+  }
+`;
+
+/* -------------------------------------------------------------------------- */
+/* 1. Tree-only Solid Decorations + Image-3 Long-Exposure Golden Sparkler     */
+/*    Spiral Ribbons + 16-Ray Starburst Topper (fades cleanly on morph)       */
+/* -------------------------------------------------------------------------- */
+
+const SPARKLER_RIBBON_VERT = /* glsl */ `
+  attribute float aPhase;
+  attribute float aRadial;
+  varying float vPhase;
+  varying float vRadial;
+  void main() {
+    vPhase = aPhase;
+    vRadial = aRadial;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const SPARKLER_RIBBON_FRAG = /* glsl */ `
+  uniform float uTime;
+  uniform float uOpacity;
+  varying float vPhase;
+  varying float vRadial;
+
+  void main() {
+    // Flowing long-exposure golden steel-wool streak shimmer
+    float flow = sin(vPhase * 18.0 - uTime * 3.8) * 0.5 + 0.5;
+    float sparkle = pow(flow, 2.2);
+    vec3 whiteHot = vec3(1.0, 0.96, 0.84);
+    vec3 blazingAmber = vec3(1.0, 0.66, 0.18);
+    vec3 copperTip = vec3(0.78, 0.32, 0.06);
+
+    vec3 col = mix(copperTip, blazingAmber, smoothstep(0.0, 0.65, vRadial));
+    col = mix(col, whiteHot, sparkle * 0.72);
+
+    float alpha = (0.38 + sparkle * 0.62) * smoothstep(0.0, 0.12, vPhase) * smoothstep(1.0, 0.86, vPhase) * uOpacity;
+    gl_FragColor = vec4(col * 1.35, alpha);
+  }
+`;
 
 interface TreeDecorationsProps {
   activeShape: ShapeId;
@@ -23,7 +98,14 @@ export function TreeDecorations({ activeShape, themeConfig }: TreeDecorationsPro
   const ornamentCount = 96;
   const giftCount = 24;
 
-  const { ornamentTransforms, giftTransforms, starGeometry } = useMemo(() => {
+  const {
+    ornamentTransforms,
+    giftTransforms,
+    starGeometry,
+    sparklerLineGeo,
+    sparklerMat,
+    starburstMat,
+  } = useMemo(() => {
     const dummy = new THREE.Object3D();
     const oMat: THREE.Matrix4[] = [];
     const goldenAngle = Math.PI * (3 - Math.sqrt(5));
@@ -58,7 +140,7 @@ export function TreeDecorations({ activeShape, themeConfig }: TreeDecorationsPro
     const starShape = new THREE.Shape();
     const spikes = 5;
     for (let i = 0; i < spikes * 2; i++) {
-      const rad = i % 2 === 0 ? 0.92 : 0.4;
+      const rad = i % 2 === 0 ? 0.88 : 0.38;
       const a = (i / (spikes * 2)) * Math.PI * 2 - Math.PI / 2;
       const x = Math.cos(a) * rad;
       const y = Math.sin(a) * rad;
@@ -75,14 +157,109 @@ export function TreeDecorations({ activeShape, themeConfig }: TreeDecorationsPro
     });
     starGeom.center();
 
-    return { ornamentTransforms: oMat, giftTransforms: gMat, starGeometry: starGeom };
+    // Build Image-3 Long-Exposure Golden Steel-Wool Swirling Filaments in ONE draw call!
+    const strandCount = 46;
+    const segsPerStrand = 44;
+    const totalVerts = strandCount * segsPerStrand * 2;
+    const positions = new Float32Array(totalVerts * 3);
+    const phases = new Float32Array(totalVerts);
+    const radials = new Float32Array(totalVerts);
+
+    let ptr = 0;
+    for (let s = 0; s < strandCount; s++) {
+      const isFlingOut = s >= 24; // 24 wrapping golden ribbons + 22 outward-flinging sparkler arcs!
+      const startH = isFlingOut ? (s - 24) / 22 : (s / 24) * 0.45;
+      const endH = isFlingOut ? Math.min(0.98, startH + 0.18) : 0.99;
+      const baseAngle = s * 1.37;
+      const turns = isFlingOut ? 0.65 : 3.4 + (s % 4) * 0.45;
+      const radialBoost = isFlingOut ? 1.18 + (s % 5) * 0.12 : 1.04 + (s % 3) * 0.04;
+
+      let prevX = 0;
+      let prevY = 0;
+      let prevZ = 0;
+
+      for (let k = 0; k <= segsPerStrand; k++) {
+        const frac = k / segsPerStrand;
+        const h = THREE.MathUtils.lerp(startH, endH, frac);
+        const y = -6.8 + h * 14.6 + (isFlingOut ? -frac * frac * 1.15 : 0);
+        const coneR = (1 - h * 0.95) * 5.75 * radialBoost;
+        const flingExtra = isFlingOut ? Math.pow(frac, 1.5) * 2.2 : Math.sin(h * 14.0 + s) * 0.28;
+        const r = coneR + flingExtra;
+        const ang = baseAngle + frac * Math.PI * 2 * turns;
+
+        const x = Math.cos(ang) * r;
+        const z = Math.sin(ang) * r;
+
+        if (k > 0) {
+          positions[ptr * 3] = prevX;
+          positions[ptr * 3 + 1] = prevY;
+          positions[ptr * 3 + 2] = prevZ;
+          phases[ptr] = (k - 1) / segsPerStrand;
+          radials[ptr] = isFlingOut ? 1 - frac * 0.7 : 0.85;
+          ptr++;
+
+          positions[ptr * 3] = x;
+          positions[ptr * 3 + 1] = y;
+          positions[ptr * 3 + 2] = z;
+          phases[ptr] = frac;
+          radials[ptr] = isFlingOut ? 1 - frac * 0.75 : 0.85;
+          ptr++;
+        }
+        prevX = x;
+        prevY = y;
+        prevZ = z;
+      }
+    }
+
+    const sGeo = new THREE.BufferGeometry();
+    sGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    sGeo.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1));
+    sGeo.setAttribute('aRadial', new THREE.BufferAttribute(radials, 1));
+
+    const sMat = new THREE.ShaderMaterial({
+      vertexShader: SPARKLER_RIBBON_VERT,
+      fragmentShader: SPARKLER_RIBBON_FRAG,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uTime: { value: 0 },
+        uOpacity: { value: 1.0 },
+      },
+    });
+
+    const flareMat = new THREE.ShaderMaterial({
+      vertexShader: STARBURST_VERT,
+      fragmentShader: STARBURST_FRAG,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uTime: { value: 0 },
+        uOpacity: { value: 1.0 },
+        uColor: { value: new THREE.Color('#ffcf68') },
+      },
+    });
+
+    return {
+      ornamentTransforms: oMat,
+      giftTransforms: gMat,
+      starGeometry: starGeom,
+      sparklerLineGeo: sGeo,
+      sparklerMat: sMat,
+      starburstMat: flareMat,
+    };
   }, []);
 
   useEffect(() => {
     return () => {
       starGeometry.dispose();
+      sparklerLineGeo.dispose();
+      sparklerMat.dispose();
+      starburstMat.dispose();
     };
-  }, [starGeometry]);
+  }, [starGeometry, sparklerLineGeo, sparklerMat, starburstMat]);
 
   useEffect(() => {
     const colors = [
@@ -127,6 +304,11 @@ export function TreeDecorations({ activeShape, themeConfig }: TreeDecorationsPro
       1 - Math.exp(-dt * 4.2),
     );
 
+    sparklerMat.uniforms.uTime.value += dt;
+    sparklerMat.uniforms.uOpacity.value = visibilityRef.current;
+    starburstMat.uniforms.uTime.value += dt;
+    starburstMat.uniforms.uOpacity.value = visibilityRef.current * 0.95;
+
     if (groupRef.current) {
       const v = visibilityRef.current;
       groupRef.current.visible = v > 0.015;
@@ -137,6 +319,7 @@ export function TreeDecorations({ activeShape, themeConfig }: TreeDecorationsPro
 
   return (
     <group ref={groupRef}>
+      {/* Original metallic ornaments & gift boxes */}
       <instancedMesh ref={ornamentsRef} args={[undefined, undefined, ornamentCount]}>
         <sphereGeometry args={[1, 14, 14]} />
         <meshStandardMaterial
@@ -152,6 +335,10 @@ export function TreeDecorations({ activeShape, themeConfig }: TreeDecorationsPro
         <meshStandardMaterial roughness={0.35} metalness={0.55} />
       </instancedMesh>
 
+      {/* Added Image-3 Long-Exposure Golden Steel-Wool Swirling Filaments */}
+      <lineSegments geometry={sparklerLineGeo} material={sparklerMat} frustumCulled={false} />
+
+      {/* Top Star + 16-Ray Golden Starburst Diffraction Flare */}
       <Float speed={2.2} rotationIntensity={0.35} floatIntensity={0.25}>
         <mesh geometry={starGeometry} position={[0, 8.15, 0]}>
           <meshStandardMaterial
@@ -162,106 +349,15 @@ export function TreeDecorations({ activeShape, themeConfig }: TreeDecorationsPro
           />
         </mesh>
       </Float>
-    </group>
-  );
-}
-
-/* -------------------------------------------------------------------------- */
-/* 2. Solid Sculpted Ruby-Rose 3D Heart Core (makes Heart unmistakably SOLID) */
-/* -------------------------------------------------------------------------- */
-
-export function SolidHeartCore({
-  activeShape,
-  controlRef,
-}: {
-  activeShape: ShapeId;
-  controlRef: React.MutableRefObject<ControlRefs>;
-}) {
-  const groupRef = useRef<THREE.Group>(null);
-  const visRef = useRef(0);
-  const timeRef = useRef(0);
-  const spinRef = useRef(0);
-
-  const heartGeometry = useMemo(() => {
-    const shape = new THREE.Shape();
-    const steps = 72;
-    const s = 0.245;
-    for (let i = 0; i <= steps; i++) {
-      const t = (i / steps) * Math.PI * 2;
-      const x = 16 * Math.pow(Math.sin(t), 3) * s;
-      const y =
-        (13 * Math.cos(t) -
-          5 * Math.cos(2 * t) -
-          2 * Math.cos(3 * t) -
-          Math.cos(4 * t)) *
-        s;
-      if (i === 0) shape.moveTo(x, y);
-      else shape.lineTo(x, y);
-    }
-    shape.closePath();
-
-    const geom = new THREE.ExtrudeGeometry(shape, {
-      depth: 0.55,
-      bevelEnabled: true,
-      bevelThickness: 1.55,
-      bevelSize: 1.05,
-      bevelSegments: 16,
-      curveSegments: 32,
-    });
-    geom.center();
-    geom.computeVertexNormals();
-    return geom;
-  }, []);
-
-  useEffect(() => {
-    return () => heartGeometry.dispose();
-  }, [heartGeometry]);
-
-  useFrame((_, rawDelta) => {
-    const dt = Math.min(rawDelta, 0.05);
-    timeRef.current += dt;
-    const target = activeShape === 'heart' ? 1.0 : 0.0;
-    visRef.current = THREE.MathUtils.lerp(visRef.current, target, 1 - Math.exp(-dt * 3.8));
-
-    if (!groupRef.current) return;
-    const v = visRef.current;
-    groupRef.current.visible = v > 0.015;
-    if (!groupRef.current.visible) return;
-
-    // Synchronized double lub-dub heartbeat matching ParticleMorphSystem
-    const beatPhase = (timeRef.current * 0.85) % 1;
-    const beat1 = Math.exp(-Math.pow((beatPhase - 0.14) * 14.0, 2.0));
-    const beat2 = Math.exp(-Math.pow((beatPhase - 0.3) * 16.0, 2.0)) * 0.65;
-    const pulse = 1.0 + (beat1 + beat2) * 0.095;
-
-    spinRef.current += dt * 0.32;
-    const [ex, ey, ez] = controlRef.current.entityPos;
-    groupRef.current.position.set(ex, ey + 0.15, ez);
-    groupRef.current.rotation.set(0, spinRef.current, 0);
-    groupRef.current.scale.setScalar(Math.max(0.001, v * pulse));
-  });
-
-  return (
-    <group ref={groupRef} visible={false}>
-      <mesh geometry={heartGeometry}>
-        <meshPhysicalMaterial
-          color="#d81b60"
-          emissive="#ff2a75"
-          emissiveIntensity={0.48}
-          roughness={0.14}
-          metalness={0.22}
-          clearcoat={1.0}
-          clearcoatRoughness={0.08}
-          reflectivity={0.95}
-        />
+      <mesh position={[0, 8.15, 0.2]} material={starburstMat}>
+        <planeGeometry args={[7.4, 7.4]} />
       </mesh>
-      <pointLight color="#ff5c93" intensity={2.2} distance={14} />
     </group>
   );
 }
 
 /* -------------------------------------------------------------------------- */
-/* 3. Morph Shockwave Ring                                                    */
+/* 2. Morph Shockwave Ring                                                    */
 /* -------------------------------------------------------------------------- */
 
 export function MorphShockwave3D({
@@ -343,7 +439,7 @@ export function MorphShockwave3D({
 }
 
 /* -------------------------------------------------------------------------- */
-/* 4. Stardust Wake Trail emitted behind flying shapes                        */
+/* 3. Stardust Wake Trail emitted behind flying shapes                        */
 /* -------------------------------------------------------------------------- */
 
 const TRAIL_COUNT = 420;
@@ -456,13 +552,15 @@ export function FlightTrail3D({
 }
 
 /* -------------------------------------------------------------------------- */
-/* 5. Cinema-Grade Multi-Stage Fireworks (Launch Trail + Lush Bokeh Comet     */
-/*    Trails for Chrysanthemum/Willow Arcs + Core Flash + Crackling Embers)   */
+/* 4. Image-3 Long-Exposure Golden Steel-Wool Sparkler Fireworks              */
+/*    - Ascending golden comet rocket                                         */
+/*    - 16-Ray Starburst Diffraction Flare at detonation                      */
+/*    - Dense swirling golden-amber cascading filaments + jewel micro-sparks  */
 /* -------------------------------------------------------------------------- */
 
 const SHELL_SLOTS = 5;
-const STARS_PER_SHELL = 76;
-const TRAIL_POINTS = 9; // 9 luminous bokeh beads per star forming thick curved comet arcs!
+const STARS_PER_SHELL = 92;
+const TRAIL_POINTS = 11; // 11 silky overlapping golden spark beads per arc!
 const TOTAL_STARS = SHELL_SLOTS * STARS_PER_SHELL;
 const TOTAL_SPARK_POINTS = TOTAL_STARS * TRAIL_POINTS + SHELL_SLOTS * 6;
 
@@ -474,7 +572,7 @@ const SPARK_VERT = /* glsl */ `
     vColor = aColor;
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
     gl_Position = projectionMatrix * mv;
-    gl_PointSize = clamp((aSize * 125.0) / max(1.0, -mv.z), 1.5, 42.0);
+    gl_PointSize = clamp((aSize * 118.0) / max(1.0, -mv.z), 1.4, 38.0);
   }
 `;
 
@@ -485,11 +583,11 @@ const SPARK_FRAG = /* glsl */ `
     float d = length(uv);
     if (d > 0.5) discard;
     float halo = pow(1.0 - d * 2.0, 2.0);
-    float core = exp(-d * d * 26.0);
-    float crossH = exp(-abs(uv.y) * 24.0) * exp(-abs(uv.x) * 5.5);
-    float crossV = exp(-abs(uv.x) * 24.0) * exp(-abs(uv.y) * 5.5);
-    float alpha = halo * 0.78 + core * 0.95 + (crossH + crossV) * 0.42;
-    gl_FragColor = vec4(vColor * (1.2 + core * 0.9), alpha);
+    float core = exp(-d * d * 28.0);
+    float crossH = exp(-abs(uv.y) * 26.0) * exp(-abs(uv.x) * 5.0);
+    float crossV = exp(-abs(uv.x) * 26.0) * exp(-abs(uv.y) * 5.0);
+    float alpha = halo * 0.78 + core * 0.96 + (crossH + crossV) * 0.45;
+    gl_FragColor = vec4(vColor * (1.22 + core * 0.9), alpha);
   }
 `;
 
@@ -503,7 +601,7 @@ interface ShellState {
   targetX: number;
   targetY: number;
   targetZ: number;
-  kind: 'willow' | 'chrysanthemum' | 'ring';
+  swirlDir: number;
   primaryColor: THREE.Color;
   secondaryColor: THREE.Color;
 }
@@ -511,6 +609,7 @@ interface ShellState {
 export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
   const pointGeomRef = useRef<THREE.BufferGeometry>(null);
   const flashLightRef = useRef<THREE.PointLight>(null);
+  const flareMeshRef = useRef<THREE.Mesh>(null);
   const slotCursorRef = useRef(0);
   const frameTickRef = useRef(0);
 
@@ -522,26 +621,28 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
     starMaxLife,
     starDrag,
     starGravity,
+    starSwirl,
     starColor,
     starHistory,
     pointPositions,
     pointColors,
     pointSizes,
     sparkMaterial,
+    flareMaterial,
   } = useMemo(() => {
     const sh: ShellState[] = Array.from({ length: SHELL_SLOTS }, () => ({
       phase: 'idle',
       age: 0,
-      launchDuration: 0.42,
+      launchDuration: 0.36,
       startX: 0,
       startY: -8.2,
       startZ: 0,
       targetX: 0,
       targetY: 4,
       targetZ: 0,
-      kind: 'willow',
-      primaryColor: new THREE.Color('#ffd875'),
-      secondaryColor: new THREE.Color('#ff8ab4'),
+      swirlDir: 1,
+      primaryColor: new THREE.Color('#ffda78'),
+      secondaryColor: new THREE.Color('#ff8c24'),
     }));
 
     const sPos = new Float32Array(TOTAL_STARS * 3);
@@ -550,6 +651,7 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
     const sMaxLife = new Float32Array(TOTAL_STARS);
     const sDrag = new Float32Array(TOTAL_STARS);
     const sGrav = new Float32Array(TOTAL_STARS);
+    const sSwirl = new Float32Array(TOTAL_STARS);
     const sCol = new Float32Array(TOTAL_STARS * 3);
     const sHist = new Float32Array(TOTAL_STARS * TRAIL_POINTS * 3);
 
@@ -570,6 +672,20 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
       blending: THREE.AdditiveBlending,
     });
 
+    const fMat = new THREE.ShaderMaterial({
+      vertexShader: STARBURST_VERT,
+      fragmentShader: STARBURST_FRAG,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uTime: { value: 0 },
+        uOpacity: { value: 0 },
+        uColor: { value: new THREE.Color('#ffd36e') },
+      },
+    });
+
     return {
       shells: sh,
       starPos: sPos,
@@ -578,18 +694,23 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
       starMaxLife: sMaxLife,
       starDrag: sDrag,
       starGravity: sGrav,
+      starSwirl: sSwirl,
       starColor: sCol,
       starHistory: sHist,
       pointPositions: pPos,
       pointColors: pCol,
       pointSizes: pSiz,
       sparkMaterial: mat,
+      flareMaterial: fMat,
     };
   }, []);
 
   useEffect(() => {
-    return () => sparkMaterial.dispose();
-  }, [sparkMaterial]);
+    return () => {
+      sparkMaterial.dispose();
+      flareMaterial.dispose();
+    };
+  }, [sparkMaterial, flareMaterial]);
 
   useEffect(() => {
     if (!trigger) return;
@@ -597,25 +718,26 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
     slotCursorRef.current = (slot + 1) % SHELL_SLOTS;
     const shell = shells[slot];
 
-    const palettes: [string, string, ShellState['kind']][] = [
-      ['#ffe49e', '#ff9b42', 'willow'],
-      ['#ff7ea8', '#ffe6b8', 'chrysanthemum'],
-      ['#7cd8ff', '#d4b5ff', 'ring'],
-      ['#ffd166', '#ff6b9d', 'willow'],
-      ['#8ef5d4', '#ffe499', 'chrysanthemum'],
+    // Golden Steel-Wool Sparkler dominant palettes with ruby/emerald/champagne accents (Image 3!)
+    const palettes: [string, string][] = [
+      ['#fff0b8', '#ff9b24'],
+      ['#ffe28a', '#e8681a'],
+      ['#ffd97d', '#ff5e8a'],
+      ['#fff2c6', '#ffaa2b'],
+      ['#ffe599', '#5eead4'],
     ];
-    const [c1, c2, kind] = palettes[trigger.id % palettes.length];
+    const [c1, c2] = palettes[trigger.id % palettes.length];
 
     shell.phase = 'launch';
     shell.age = 0;
-    shell.launchDuration = 0.34 + Math.random() * 0.12;
-    shell.startX = trigger.origin[0] * 0.55;
+    shell.launchDuration = 0.32 + Math.random() * 0.1;
+    shell.startX = trigger.origin[0] * 0.5;
     shell.startY = -7.6;
     shell.startZ = trigger.origin[2];
     shell.targetX = trigger.origin[0];
-    shell.targetY = Math.max(2.4, trigger.origin[1]);
+    shell.targetY = Math.max(2.6, trigger.origin[1]);
     shell.targetZ = trigger.origin[2];
-    shell.kind = kind;
+    shell.swirlDir = trigger.id % 2 === 0 ? 1 : -1;
     shell.primaryColor.set(c1);
     shell.secondaryColor.set(c2);
   }, [trigger, shells]);
@@ -625,14 +747,15 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
   useFrame((_, rawDelta) => {
     const dt = Math.min(rawDelta, 0.045);
     frameTickRef.current += 1;
-    // Sample trail history every 2nd frame so comet tails span a lush ~0.35s arc!
     const shouldShiftHistory = frameTickRef.current % 2 === 0;
+    flareMaterial.uniforms.uTime.value += dt;
 
     let flashIntensity = 0;
     let flashX = 0;
     let flashY = 4;
     let flashZ = 0;
-    let flashColor = '#ffe4a8';
+    let flashColor = '#ffdf8a';
+    let bestFlareOpacity = 0;
 
     for (let s = 0; s < SHELL_SLOTS; s++) {
       const shell = shells[s];
@@ -642,20 +765,18 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
         shell.age += dt;
         const t = Math.min(1, shell.age / shell.launchDuration);
 
-        // Glowing 6-bead ascending rocket comet tail
         for (let k = 0; k < 6; k++) {
           const pIdx = rocketBase + k;
-          const lag = k * 0.04;
-          const kt = Math.max(0, t - lag);
+          const kt = Math.max(0, t - k * 0.042);
           const ke = 1 - Math.pow(1 - kt, 2.0);
           pointPositions[pIdx * 3] = THREE.MathUtils.lerp(shell.startX, shell.targetX, kt);
           pointPositions[pIdx * 3 + 1] = THREE.MathUtils.lerp(shell.startY, shell.targetY, ke);
           pointPositions[pIdx * 3 + 2] = THREE.MathUtils.lerp(shell.startZ, shell.targetZ, kt);
           const fade = 1 - k / 6;
           pointColors[pIdx * 3] = 1.0 * fade;
-          pointColors[pIdx * 3 + 1] = 0.88 * fade;
-          pointColors[pIdx * 3 + 2] = 0.62 * fade;
-          pointSizes[pIdx] = (2.6 - k * 0.32) * fade;
+          pointColors[pIdx * 3 + 1] = 0.86 * fade;
+          pointColors[pIdx * 3 + 2] = 0.52 * fade;
+          pointSizes[pIdx] = (2.5 - k * 0.3) * fade;
         }
 
         if (t >= 1) {
@@ -669,50 +790,34 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
           const startIdx = s * STARS_PER_SHELL;
           for (let i = 0; i < STARS_PER_SHELL; i++) {
             const idx = startIdx + i;
-            let vx = 0;
-            let vy = 0;
-            let vz = 0;
-
-            if (shell.kind === 'ring' && i < STARS_PER_SHELL * 0.65) {
-              const ang = (i / (STARS_PER_SHELL * 0.65)) * Math.PI * 2;
-              const spd = 8.4 + (Math.random() - 0.5) * 0.9;
-              vx = Math.cos(ang) * spd;
-              vy = Math.sin(ang) * spd * 0.88;
-              vz = (Math.random() - 0.5) * 1.5;
-            } else {
-              const u = Math.random();
-              const v = Math.random();
-              const theta = u * Math.PI * 2;
-              const phi = Math.acos(2 * v - 1);
-              const baseSpd =
-                shell.kind === 'willow'
-                  ? 6.2 + Math.random() * 4.4
-                  : 7.2 + Math.random() * 4.2;
-              vx = Math.sin(phi) * Math.cos(theta) * baseSpd;
-              vy = Math.cos(phi) * baseSpd;
-              vz = Math.sin(phi) * Math.sin(theta) * baseSpd;
-            }
+            const u = Math.random();
+            const v = Math.random();
+            const theta = u * Math.PI * 2;
+            const phi = Math.acos(2 * v - 1);
+            const spd = 6.0 + Math.random() * 5.2;
 
             starPos[idx * 3] = shell.targetX;
             starPos[idx * 3 + 1] = shell.targetY;
             starPos[idx * 3 + 2] = shell.targetZ;
 
-            starVel[idx * 3] = vx;
-            starVel[idx * 3 + 1] = vy;
-            starVel[idx * 3 + 2] = vz;
+            starVel[idx * 3] = Math.sin(phi) * Math.cos(theta) * spd;
+            starVel[idx * 3 + 1] = Math.cos(phi) * spd;
+            starVel[idx * 3 + 2] = Math.sin(phi) * Math.sin(theta) * spd;
 
-            // Generous 2.4–3.4s lingering burn time for rich weeping willow trails
-            const maxL =
-              shell.kind === 'willow'
-                ? 2.8 + Math.random() * 0.85
-                : 2.1 + Math.random() * 0.7;
+            const maxL = 2.6 + Math.random() * 0.95;
             starLife[idx] = maxL;
             starMaxLife[idx] = maxL;
-            starDrag[idx] = shell.kind === 'willow' ? 1.55 : 1.25;
-            starGravity[idx] = shell.kind === 'willow' ? 3.5 : 2.5;
+            starDrag[idx] = 1.45;
+            starGravity[idx] = 3.6;
+            // Subtle vortex angular curl mimicking long-exposure steel-wool spiral arcs!
+            starSwirl[idx] = shell.swirlDir * (1.2 + Math.random() * 0.8);
 
-            const mixRatio = i % 3 === 0 ? 0.78 : Math.random() * 0.35;
-            tmpCol.copy(shell.primaryColor).lerp(shell.secondaryColor, mixRatio);
+            // 85% blazing steel-wool gold/amber, 15% ruby/emerald jewel embers like Image 3
+            if (i % 7 === 0) {
+              tmpCol.set(i % 14 === 0 ? '#ff4d6d' : '#4ade80');
+            } else {
+              tmpCol.copy(shell.primaryColor).lerp(shell.secondaryColor, Math.random() * 0.72);
+            }
             starColor[idx * 3] = tmpCol.r;
             starColor[idx * 3 + 1] = tmpCol.g;
             starColor[idx * 3 + 2] = tmpCol.b;
@@ -727,14 +832,16 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
         }
       } else if (shell.phase === 'burst') {
         shell.age += dt;
-        if (shell.age < 0.35) {
-          const f = (1 - shell.age / 0.35) * 7.5;
-          if (f > flashIntensity) {
-            flashIntensity = f;
+        if (shell.age < 0.55) {
+          const fRatio = 1 - shell.age / 0.55;
+          const intensity = fRatio * 7.5;
+          if (intensity > flashIntensity) {
+            flashIntensity = intensity;
             flashX = shell.targetX;
             flashY = shell.targetY;
             flashZ = shell.targetZ;
             flashColor = `#${shell.primaryColor.getHexString()}`;
+            bestFlareOpacity = Math.pow(fRatio, 1.4);
           }
         }
         if (shell.age > 3.8) shell.phase = 'idle';
@@ -746,7 +853,6 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
       }
     }
 
-    // Update all burst stars + lush 9-bead glowing bokeh comet tails
     for (let i = 0; i < TOTAL_STARS; i++) {
       const l = starLife[i];
       const ptBase = i * TRAIL_POINTS;
@@ -763,10 +869,17 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
       starLife[i] = nextLife;
       const lifeRatio = Math.max(0, nextLife / starMaxLife[i]);
 
+      // Apply tangential vortex swirl + air drag + weeping willow gravity
       const dragFactor = Math.exp(-dt * starDrag[i]);
-      starVel[i * 3] *= dragFactor;
+      const swirlAngle = starSwirl[i] * dt * (0.4 + lifeRatio * 0.6);
+      const cs = Math.cos(swirlAngle);
+      const sn = Math.sin(swirlAngle);
+      const vx0 = starVel[i * 3];
+      const vz0 = starVel[i * 3 + 2];
+
+      starVel[i * 3] = (vx0 * cs - vz0 * sn) * dragFactor;
       starVel[i * 3 + 1] = starVel[i * 3 + 1] * dragFactor - starGravity[i] * dt;
-      starVel[i * 3 + 2] *= dragFactor;
+      starVel[i * 3 + 2] = (vx0 * sn + vz0 * cs) * dragFactor;
 
       const nx = starPos[i * 3] + starVel[i * 3] * dt;
       const ny = starPos[i * 3 + 1] + starVel[i * 3 + 1] * dt;
@@ -787,12 +900,12 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
       starHistory[histBase + 1] = ny;
       starHistory[histBase + 2] = nz;
 
-      const hotFlash = Math.pow(lifeRatio, 3.5) * 0.72;
+      const hotFlash = Math.pow(lifeRatio, 3.2) * 0.72;
       const crackle =
         lifeRatio < 0.34
-          ? 0.32 + 0.68 * Math.abs(Math.sin(nextLife * 36.0 + i * 1.9))
+          ? 0.3 + 0.7 * Math.abs(Math.sin(nextLife * 38.0 + i * 1.9))
           : 1.0;
-      const lifeFade = Math.pow(lifeRatio, 0.65) * crackle;
+      const lifeFade = Math.pow(lifeRatio, 0.6) * crackle;
 
       const cr = Math.min(1, starColor[i * 3] + hotFlash) * lifeFade;
       const cg = Math.min(1, starColor[i * 3 + 1] + hotFlash) * lifeFade;
@@ -801,17 +914,17 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
       for (let k = 0; k < TRAIL_POINTS; k++) {
         const pIdx = ptBase + k;
         const hOff = histBase + k * 3;
-        const tailFalloff = Math.pow(1 - k / TRAIL_POINTS, 1.45);
+        const tailFalloff = Math.pow(1 - k / TRAIL_POINTS, 1.35);
 
         pointPositions[pIdx * 3] = starHistory[hOff];
         pointPositions[pIdx * 3 + 1] = starHistory[hOff + 1];
         pointPositions[pIdx * 3 + 2] = starHistory[hOff + 2];
 
-        pointColors[pIdx * 3] = cr * tailFalloff * 1.25;
-        pointColors[pIdx * 3 + 1] = cg * tailFalloff * 1.25;
-        pointColors[pIdx * 3 + 2] = cb * tailFalloff * 1.25;
+        pointColors[pIdx * 3] = cr * tailFalloff * 1.28;
+        pointColors[pIdx * 3 + 1] = cg * tailFalloff * 1.28;
+        pointColors[pIdx * 3 + 2] = cb * tailFalloff * 1.28;
 
-        pointSizes[pIdx] = (k === 0 ? 2.25 : 1.55) * tailFalloff * (0.45 + lifeRatio * 0.85);
+        pointSizes[pIdx] = (k === 0 ? 2.15 : 1.32) * tailFalloff * (0.45 + lifeRatio * 0.85);
       }
     }
 
@@ -820,6 +933,15 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
       if (flashIntensity > 0.05) {
         flashLightRef.current.position.set(flashX, flashY, flashZ);
         flashLightRef.current.color.set(flashColor);
+      }
+    }
+
+    if (flareMeshRef.current) {
+      flareMeshRef.current.visible = bestFlareOpacity > 0.02;
+      if (flareMeshRef.current.visible) {
+        flareMeshRef.current.position.set(flashX, flashY, flashZ);
+        flareMeshRef.current.scale.setScalar(1.0 + (1 - bestFlareOpacity) * 0.85);
+        flareMaterial.uniforms.uOpacity.value = bestFlareOpacity;
       }
     }
 
@@ -833,6 +955,11 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
   return (
     <group>
       <pointLight ref={flashLightRef} intensity={0} distance={38} decay={1.5} />
+
+      {/* 16-Ray Starburst Diffraction Flare at Detonation Core */}
+      <mesh ref={flareMeshRef} material={flareMaterial} visible={false}>
+        <planeGeometry args={[10.5, 10.5]} />
+      </mesh>
 
       <points frustumCulled={false} material={sparkMaterial}>
         <bufferGeometry ref={pointGeomRef}>
@@ -861,7 +988,7 @@ export function Fireworks3D({ trigger }: { trigger: FireworkTrigger | null }) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* 6. Ambient Cosmic Stardust Background                                      */
+/* 5. Ambient Cosmic Stardust Background                                      */
 /* -------------------------------------------------------------------------- */
 
 export function AmbientStardust({ count = 620 }: { count?: number }) {
@@ -891,7 +1018,7 @@ export function AmbientStardust({ count = 620 }: { count?: number }) {
       </bufferGeometry>
       <pointsMaterial
         size={0.14}
-        color="#e7dcc8"
+        color="#f0dfbe"
         transparent
         opacity={0.38}
         depthWrite={false}

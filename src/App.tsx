@@ -507,8 +507,8 @@ export function App() {
             <div className="topbar-bg-switch" role="group" aria-label="艺术空间背景">
               {(
                 [
-                  ['velvet', '黑曜丝绒'],
-                  ['ink', '水墨青岚'],
+                  ['velvet', '月夜油画'],
+                  ['ink', '暗夜紫金'],
                   ['aurora', '丝绸极光'],
                 ] as [StageBackgroundMode, string][]
               ).map(([mode, label]) => (

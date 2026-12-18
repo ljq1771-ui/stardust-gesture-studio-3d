@@ -471,8 +471,8 @@ export function StudioSidebar({
               <div className="studio-tier-grid">
                 {(
                   [
-                    ['velvet', '黑曜丝绒', '美术馆柔光'],
-                    ['ink', '水墨青岚', '宣纸淡墨雾'],
+                    ['velvet', '月夜油画', '青蓝厚涂弯月'],
+                    ['ink', '暗夜紫金', '紫金厚涂光环'],
                     ['aurora', '丝绸极光', '冰湖流光幕'],
                   ] as [StageBackgroundMode, string, string][]
                 ).map(([mode, name, sub]) => (
