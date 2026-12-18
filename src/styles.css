@@ -127,6 +127,36 @@ select:focus-visible {
   border-left: 1px solid var(--border-subtle);
 }
 
+.topbar-perf-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--border-subtle);
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.topbar-perf-worker {
+  color: var(--accent-ok);
+  padding-left: 6px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.cam-thread-tag {
+  font-size: 9px;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(110, 231, 183, 0.14);
+  color: var(--accent-ok);
+  border: 1px solid rgba(110, 231, 183, 0.35);
+}
+
 .topbar-bg-switch {
   display: inline-flex;
   padding: 2px;

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { FilesetResolver, GestureRecognizer } from '@mediapipe/tasks-vision';
 import type { ControlRefs, ShapeId } from '../types';
 import { analyzeHands, type HandFrameInput } from '../vision/gestureAnalyzer';
+import { GestureStateMachine } from '../vision/gestureStateMachine';
 import { CameraIcon } from './Icons';
 
 const HAND_CONNECTIONS: [number, number][] = [
@@ -15,7 +16,6 @@ const HAND_CONNECTIONS: [number, number][] = [
 
 interface GestureControllerProps {
   enabled: boolean;
-  /** 'inline' docks at the top of the right studio sidebar; 'floating' keeps tracking & compact preview when sidebar is hidden */
   variant: 'inline' | 'floating';
   mirrorCamera: boolean;
   autoStartCamera: boolean;
@@ -48,6 +48,7 @@ export function GestureController({
   const [hudBadge, setHudBadge] = useState('准备离线视觉引擎...');
   const [holdRatio, setHoldRatio] = useState(0);
   const [inFrameHands, setInFrameHands] = useState(0);
+  const [threadTag, setThreadTag] = useState<'Worker' | 'Main' | ''>('');
 
   const callbacksRef = useRef({ onShapeChange, onCycleTheme, onFirework, onStatusChange });
   callbacksRef.current = { onShapeChange, onCycleTheme, onFirework, onStatusChange };
@@ -57,44 +58,206 @@ export function GestureController({
 
   useEffect(() => {
     if (!enabled) {
-      controlRef.current.steerActive = false;
-      controlRef.current.wingFlapActive = false;
-      controlRef.current.handCount = 0;
-      controlRef.current.rawHandCount = 0;
-      controlRef.current.primaryActorLocked = false;
-      controlRef.current.holdShape = null;
-      controlRef.current.holdRatio = 0;
+      const c = controlRef.current;
+      c.steerActive = false;
+      c.wingFlapActive = false;
+      c.handCount = 0;
+      c.rawHandCount = 0;
+      c.primaryActorLocked = false;
+      c.holdShape = null;
+      c.holdRatio = 0;
+      c.inferMs = 0;
+      c.visionThread = 'Idle';
       setInFrameHands(0);
       setHoldRatio(0);
+      setThreadTag('');
       return;
     }
 
     let cancelled = false;
     let stream: MediaStream | null = null;
-    let recognizer: GestureRecognizer | null = null;
+    let worker: Worker | null = null;
+    let mainRecognizer: GestureRecognizer | null = null;
+    let useWorker = false;
+    let workerBusy = false;
     let rafId = 0;
     let reconnectTimer = 0;
+    let lastDrawnHands: HandFrameInput[] = [];
+    let lastLockedIndices: number[] = [];
+    let lastSteerVec = { active: false, x: 0, y: 0 };
 
-    let pendingShape: ShapeId | null = null;
-    let pendingStartMs = 0;
-    let lastMorphTriggerMs = 0;
-    let lastSteerActiveMs = -9999;
-    let lastThemeMs = 0;
-    let lastFireworkMs = 0;
-    let prevFlapY: number | null = null;
-    let smoothSteerX = 0;
-    let smoothSteerY = 0;
+    const stateMachine = new GestureStateMachine();
 
-    async function ensureRecognizer() {
-      if (recognizer) return recognizer;
-      setHudBadge('加载离线双手模型...');
-      callbacksRef.current.onStatusChange('正在加载离线视觉模型...');
+    function processInferenceResult(rawHands: HandFrameInput[], inferMs: number) {
+      if (cancelled) return;
+      const nowMs = performance.now();
+      const mirror = mirrorRef.current;
+      const analysis = analyzeHands(rawHands, mirror);
+      const out = stateMachine.update(analysis, nowMs);
 
+      lastDrawnHands = rawHands;
+      lastLockedIndices = analysis.lockedIndices;
+      lastSteerVec = { active: out.steerActive, x: out.steerX, y: out.steerY };
+
+      const ctrl = controlRef.current;
+      ctrl.rawHandCount = rawHands.length;
+      ctrl.handCount = analysis.lockedIndices.length;
+      ctrl.primaryActorLocked = analysis.lockedIndices.length > 0;
+      ctrl.gestureText = analysis.gestureLabel;
+      ctrl.steerText = out.steerLabel;
+      ctrl.steerActive = out.steerActive;
+      ctrl.steerX = out.steerX;
+      ctrl.steerY = out.steerY;
+      ctrl.wingFlapActive = out.wingFlapActive;
+      ctrl.wingFlapBoost = out.wingFlapBoost;
+      ctrl.holdShape = out.holdShape;
+      ctrl.holdRatio = out.holdRatio;
+      ctrl.inferMs = Math.round(inferMs * 10) / 10;
+
+      if (ctrl.primaryActorLocked) {
+        ctrl.lastActivityMs = nowMs;
+        ctrl.attractCruising = false;
+      }
+
+      if (out.triggeredShape) {
+        callbacksRef.current.onShapeChange(out.triggeredShape);
+      }
+      if (out.triggeredAction === 'theme') {
+        callbacksRef.current.onCycleTheme();
+      } else if (out.triggeredAction === 'firework') {
+        callbacksRef.current.onFirework();
+      }
+
+      setInFrameHands(analysis.lockedIndices.length);
+      setHoldRatio(out.holdRatio);
+      setHudBadge(out.displayBadge);
+    }
+
+    function drawPreviewCanvas(vid: HTMLVideoElement) {
+      const cvs = canvasRef.current;
+      if (!cvs) return;
+      const ctx = cvs.getContext('2d');
+      if (!ctx) return;
+
+      const mirror = mirrorRef.current;
+      const w = cvs.width;
+      const h = cvs.height;
+      ctx.clearRect(0, 0, w, h);
+
+      ctx.save();
+      if (mirror) {
+        ctx.translate(w, 0);
+        ctx.scale(-1, 1);
+      }
+      ctx.drawImage(vid, 0, 0, w, h);
+      ctx.restore();
+
+      ctx.fillStyle = 'rgba(5, 8, 22, 0.24)';
+      ctx.fillRect(0, 0, w, h);
+
+      const lockedSet = new Set(lastLockedIndices);
+      lastDrawnHands.forEach((hand, hIdx) => {
+        const isPrimary = lockedSet.has(hIdx);
+        ctx.strokeStyle = isPrimary ? '#7cd4ff' : 'rgba(148, 163, 184, 0.35)';
+        ctx.lineWidth = isPrimary ? 2.2 : 1.2;
+
+        for (const [a, b] of HAND_CONNECTIONS) {
+          const pa = hand.landmarks[a];
+          const pb = hand.landmarks[b];
+          const ax = (mirror ? 1 - pa.x : pa.x) * w;
+          const bx = (mirror ? 1 - pb.x : pb.x) * w;
+          ctx.beginPath();
+          ctx.moveTo(ax, pa.y * h);
+          ctx.lineTo(bx, pb.y * h);
+          ctx.stroke();
+        }
+
+        ctx.fillStyle = isPrimary ? '#ffffff' : 'rgba(148, 163, 184, 0.4)';
+        for (const p of hand.landmarks) {
+          const px = (mirror ? 1 - p.x : p.x) * w;
+          ctx.beginPath();
+          ctx.arc(px, p.y * h, isPrimary ? 2.4 : 1.4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      });
+
+      if (lastSteerVec.active && lastLockedIndices.length > 0) {
+        const anchorHand = lastDrawnHands[lastLockedIndices[0]];
+        if (anchorHand) {
+          const tip = anchorHand.landmarks[8];
+          const sx = (mirror ? 1 - tip.x : tip.x) * w;
+          const sy = tip.y * h;
+          const ex = sx + lastSteerVec.x * 48;
+          const ey = sy - lastSteerVec.y * 48;
+
+          ctx.strokeStyle = '#e8c78a';
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(ex, ey);
+          ctx.stroke();
+
+          ctx.fillStyle = '#e8c78a';
+          ctx.beginPath();
+          ctx.arc(ex, ey, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    async function initWorkerOrFallback(): Promise<boolean> {
+      // 1. Prefer dedicated Web Worker (MediaPipe official Web pattern)
+      if (typeof Worker !== 'undefined' && typeof createImageBitmap === 'function') {
+        try {
+          const w = new Worker(new URL('../vision/gesture.worker.ts', import.meta.url), {
+            type: 'module',
+          });
+          const ready = await new Promise<boolean>((resolve) => {
+            const timeout = window.setTimeout(() => resolve(false), 12000);
+            w.onmessage = (ev) => {
+              if (ev.data?.type === 'READY') {
+                window.clearTimeout(timeout);
+                resolve(true);
+              } else if (ev.data?.type === 'ERROR') {
+                window.clearTimeout(timeout);
+                resolve(false);
+              }
+            };
+            w.onerror = () => {
+              window.clearTimeout(timeout);
+              resolve(false);
+            };
+            w.postMessage({ type: 'INIT', baseUrl: window.location.origin });
+          });
+
+          if (ready && !cancelled) {
+            worker = w;
+            useWorker = true;
+            worker.onmessage = (ev) => {
+              if (ev.data?.type === 'RESULT') {
+                workerBusy = false;
+                processInferenceResult(ev.data.hands, ev.data.inferMs);
+              } else if (ev.data?.type === 'ERROR') {
+                workerBusy = false;
+              }
+            };
+            controlRef.current.visionThread = 'Worker';
+            setThreadTag('Worker');
+            return true;
+          }
+          w.terminate();
+        } catch {
+          // Fall through cleanly to main-thread fallback
+        }
+      }
+
+      if (cancelled) return false;
+
+      // 2. Graceful main-thread fallback
       const vision = await FilesetResolver.forVisionTasks('/mediapipe/wasm');
-      if (cancelled) return null;
-
+      if (cancelled) return false;
       try {
-        recognizer = await GestureRecognizer.createFromOptions(vision, {
+        mainRecognizer = await GestureRecognizer.createFromOptions(vision, {
           baseOptions: {
             modelAssetPath: '/mediapipe/models/gesture_recognizer.task',
             delegate: 'GPU',
@@ -106,7 +269,7 @@ export function GestureController({
           minTrackingConfidence: 0.5,
         });
       } catch {
-        recognizer = await GestureRecognizer.createFromOptions(vision, {
+        mainRecognizer = await GestureRecognizer.createFromOptions(vision, {
           baseOptions: {
             modelAssetPath: '/mediapipe/models/gesture_recognizer.task',
             delegate: 'CPU',
@@ -115,14 +278,22 @@ export function GestureController({
           numHands: 4,
         });
       }
-      return recognizer;
+      useWorker = false;
+      controlRef.current.visionThread = 'Main';
+      setThreadTag('Main');
+      return true;
     }
 
     async function startCameraSession() {
       if (cancelled) return;
       try {
-        const rec = await ensureRecognizer();
-        if (cancelled || !rec) return;
+        setHudBadge('启动独立推理线程...');
+        callbacksRef.current.onStatusChange('正在初始化离线 Web Worker 手势引擎...');
+
+        if (!worker && !mainRecognizer) {
+          const ok = await initWorkerOrFallback();
+          if (!ok || cancelled) return;
+        }
 
         setHudBadge('正在请求摄像头...');
         stream = await navigator.mediaDevices.getUserMedia({
@@ -153,7 +324,11 @@ export function GestureController({
         }
 
         setHudBadge('请将手举入虚线框内');
-        callbacksRef.current.onStatusChange('离线双手识别运行中');
+        callbacksRef.current.onStatusChange(
+          useWorker
+            ? '离线 Web Worker 独立线程追踪中（1 Euro 滤波 + 遮挡容忍）'
+            : '离线主线程追踪中（1 Euro 滤波 + 遮挡容忍）',
+        );
 
         let lastVideoTime = -1;
 
@@ -162,186 +337,42 @@ export function GestureController({
           rafId = requestAnimationFrame(loop);
 
           const vid = videoRef.current;
-          const cvs = canvasRef.current;
-          if (!vid || !recognizer || vid.readyState < 2) return;
+          if (!vid || vid.readyState < 2) return;
+
+          // Always keep preview canvas silky smooth at display refresh rate
+          drawPreviewCanvas(vid);
+
           if (vid.currentTime === lastVideoTime) return;
           lastVideoTime = vid.currentTime;
 
-          const nowMs = performance.now();
-          const result = recognizer.recognizeForVideo(vid, nowMs);
-
-          const rawHands: HandFrameInput[] = (result.landmarks || []).map((lms, idx) => ({
-            landmarks: lms,
-            categoryName: result.gestures?.[idx]?.[0]?.categoryName ?? 'None',
-            categoryScore: result.gestures?.[idx]?.[0]?.score ?? 0,
-          }));
-
-          const mirror = mirrorRef.current;
-          const analysis = analyzeHands(rawHands, mirror);
-          const ctrl = controlRef.current;
-
-          ctrl.rawHandCount = rawHands.length;
-          ctrl.handCount = analysis.lockedIndices.length;
-          ctrl.primaryActorLocked = analysis.lockedIndices.length > 0;
-          ctrl.gestureText = analysis.gestureLabel;
-          ctrl.steerText = analysis.steerLabel;
-
-          if (ctrl.primaryActorLocked) {
-            ctrl.lastActivityMs = nowMs;
-            ctrl.attractCruising = false;
-          }
-
-          // 1. Directional steering + flight guard
-          if (analysis.steerActive) {
-            lastSteerActiveMs = nowMs;
-            smoothSteerX = smoothSteerX * 0.65 + analysis.steerX * 0.35;
-            smoothSteerY = smoothSteerY * 0.65 + analysis.steerY * 0.35;
-            ctrl.steerActive = true;
-            ctrl.steerX = smoothSteerX;
-            ctrl.steerY = smoothSteerY;
-          } else {
-            ctrl.steerActive = false;
-            smoothSteerX *= 0.8;
-            smoothSteerY *= 0.8;
-          }
-
-          const inFlightGuard = nowMs - lastSteerActiveMs < 1200;
-
-          // 2. Butterfly wing-flap sync
-          if (analysis.butterflyFlapY !== null) {
-            ctrl.wingFlapActive = true;
-            if (prevFlapY !== null) {
-              const delta = Math.abs(analysis.butterflyFlapY - prevFlapY);
-              ctrl.wingFlapBoost = Math.min(1.8, delta * 35);
+          if (useWorker && worker) {
+            // Backpressure gate: never queue multiple frames into the worker
+            if (!workerBusy) {
+              workerBusy = true;
+              const ts = performance.now();
+              createImageBitmap(vid)
+                .then((bitmap) => {
+                  if (cancelled || !worker) {
+                    bitmap.close();
+                    workerBusy = false;
+                    return;
+                  }
+                  worker.postMessage({ type: 'FRAME', bitmap, timestamp: ts }, [bitmap]);
+                })
+                .catch(() => {
+                  workerBusy = false;
+                });
             }
-            prevFlapY = analysis.butterflyFlapY;
-          } else {
-            ctrl.wingFlapActive = false;
-            ctrl.wingFlapBoost *= 0.85;
-            prevFlapY = null;
-          }
-
-          // 3. Tiered hold debounce (two-hand 400ms / one-hand 750ms) + 1.2s flight guard
-          const blockedByFlightGuard =
-            inFlightGuard && analysis.shapeSource === 'one-hand';
-          const effectiveCandidate = blockedByFlightGuard ? null : analysis.shapeCandidate;
-          const holdMs = analysis.shapeSource === 'two-hand' ? 400 : 750;
-
-          if (effectiveCandidate) {
-            if (pendingShape === effectiveCandidate) {
-              const elapsed = nowMs - pendingStartMs;
-              const ratio = Math.min(1, elapsed / holdMs);
-              setHoldRatio(ratio);
-              ctrl.holdShape = effectiveCandidate;
-              ctrl.holdRatio = ratio;
-              if (elapsed >= holdMs && nowMs - lastMorphTriggerMs > 650) {
-                lastMorphTriggerMs = nowMs;
-                callbacksRef.current.onShapeChange(effectiveCandidate);
-                pendingStartMs = nowMs + 99999;
-                ctrl.holdRatio = 0;
-              }
-            } else {
-              pendingShape = effectiveCandidate;
-              pendingStartMs = nowMs;
-              setHoldRatio(0.05);
-              ctrl.holdShape = effectiveCandidate;
-              ctrl.holdRatio = 0.05;
-            }
-          } else {
-            pendingShape = null;
-            setHoldRatio(0);
-            ctrl.holdShape = null;
-            ctrl.holdRatio = 0;
-          }
-
-          // 4. Action gestures shielded during flight guard
-          if (!inFlightGuard) {
-            if (analysis.actionCandidate === 'theme' && nowMs - lastThemeMs > 1400) {
-              lastThemeMs = nowMs;
-              callbacksRef.current.onCycleTheme();
-            } else if (analysis.actionCandidate === 'firework' && nowMs - lastFireworkMs > 1100) {
-              lastFireworkMs = nowMs;
-              callbacksRef.current.onFirework();
-            }
-          }
-
-          setInFrameHands(analysis.lockedIndices.length);
-          setHudBadge(
-            blockedByFlightGuard
-              ? '飞行防误切保护中...'
-              : analysis.lockedIndices.length > 0
-                ? analysis.gestureLabel
-                : '请将手举入虚线框内',
-          );
-
-          // 5. Render mirrored camera + skeletons + pointing vector onto preview canvas
-          if (cvs) {
-            const ctx = cvs.getContext('2d');
-            if (ctx) {
-              const w = cvs.width;
-              const h = cvs.height;
-              ctx.clearRect(0, 0, w, h);
-
-              ctx.save();
-              if (mirror) {
-                ctx.translate(w, 0);
-                ctx.scale(-1, 1);
-              }
-              ctx.drawImage(vid, 0, 0, w, h);
-              ctx.restore();
-
-              ctx.fillStyle = 'rgba(5, 8, 22, 0.25)';
-              ctx.fillRect(0, 0, w, h);
-
-              const lockedSet = new Set(analysis.lockedIndices);
-              rawHands.forEach((hand, hIdx) => {
-                const isPrimary = lockedSet.has(hIdx);
-                ctx.strokeStyle = isPrimary ? '#7cd4ff' : 'rgba(148, 163, 184, 0.35)';
-                ctx.lineWidth = isPrimary ? 2.2 : 1.2;
-
-                for (const [a, b] of HAND_CONNECTIONS) {
-                  const pa = hand.landmarks[a];
-                  const pb = hand.landmarks[b];
-                  const ax = (mirror ? 1 - pa.x : pa.x) * w;
-                  const bx = (mirror ? 1 - pb.x : pb.x) * w;
-                  ctx.beginPath();
-                  ctx.moveTo(ax, pa.y * h);
-                  ctx.lineTo(bx, pb.y * h);
-                  ctx.stroke();
-                }
-
-                ctx.fillStyle = isPrimary ? '#ffffff' : 'rgba(148, 163, 184, 0.4)';
-                for (const p of hand.landmarks) {
-                  const px = (mirror ? 1 - p.x : p.x) * w;
-                  ctx.beginPath();
-                  ctx.arc(px, p.y * h, isPrimary ? 2.4 : 1.4, 0, Math.PI * 2);
-                  ctx.fill();
-                }
-              });
-
-              if (analysis.steerActive && analysis.lockedIndices.length > 0) {
-                const anchorHand = rawHands[analysis.lockedIndices[0]];
-                if (anchorHand) {
-                  const tip = anchorHand.landmarks[8];
-                  const sx = (mirror ? 1 - tip.x : tip.x) * w;
-                  const sy = tip.y * h;
-                  const ex = sx + analysis.steerX * 48;
-                  const ey = sy - analysis.steerY * 48;
-
-                  ctx.strokeStyle = '#f5d08a';
-                  ctx.lineWidth = 3;
-                  ctx.beginPath();
-                  ctx.moveTo(sx, sy);
-                  ctx.lineTo(ex, ey);
-                  ctx.stroke();
-
-                  ctx.fillStyle = '#f5d08a';
-                  ctx.beginPath();
-                  ctx.arc(ex, ey, 4.5, 0, Math.PI * 2);
-                  ctx.fill();
-                }
-              }
-            }
+          } else if (mainRecognizer) {
+            const t0 = performance.now();
+            const res = mainRecognizer.recognizeForVideo(vid, t0);
+            const inferMs = performance.now() - t0;
+            const rawHands: HandFrameInput[] = (res.landmarks || []).map((lms, idx) => ({
+              landmarks: lms,
+              categoryName: res.gestures?.[idx]?.[0]?.categoryName ?? 'None',
+              categoryScore: res.gestures?.[idx]?.[0]?.score ?? 0,
+            }));
+            processInferenceResult(rawHands, inferMs);
           }
         };
 
@@ -360,22 +391,28 @@ export function GestureController({
       cancelled = true;
       cancelAnimationFrame(rafId);
       window.clearTimeout(reconnectTimer);
+      stateMachine.reset();
       if (stream) stream.getTracks().forEach((t) => t.stop());
-      if (recognizer) recognizer.close();
-      controlRef.current.steerActive = false;
-      controlRef.current.wingFlapActive = false;
-      controlRef.current.handCount = 0;
-      controlRef.current.rawHandCount = 0;
-      controlRef.current.primaryActorLocked = false;
-      controlRef.current.holdShape = null;
-      controlRef.current.holdRatio = 0;
+      if (worker) {
+        worker.postMessage({ type: 'CLOSE' });
+        worker.terminate();
+      }
+      if (mainRecognizer) mainRecognizer.close();
+      const c = controlRef.current;
+      c.steerActive = false;
+      c.wingFlapActive = false;
+      c.handCount = 0;
+      c.rawHandCount = 0;
+      c.primaryActorLocked = false;
+      c.holdShape = null;
+      c.holdRatio = 0;
+      c.inferMs = 0;
+      c.visionThread = 'Idle';
     };
   }, [enabled, controlRef]);
 
-  // If camera is OFF and we're in floating/immersive mode, render nothing
   if (!enabled && variant === 'floating') return null;
 
-  // When camera is OFF inside the right studio sidebar, render a crystal-clear framing placeholder card
   if (!enabled && variant === 'inline') {
     return (
       <section className="cam-card is-idle" aria-label="手势摄像头入镜监测">
@@ -385,13 +422,9 @@ export function GestureController({
           </div>
           <div className="cam-placeholder-title">实时手势入镜监测</div>
           <div className="cam-placeholder-sub">
-            开启后可在此实时确认双手是否入镜与手势识别状态
+            独立 Web Worker 离线推理 · 1 Euro 抗抖滤波 · 距离自适应
           </div>
-          <button
-            type="button"
-            className="studio-btn-primary"
-            onClick={onToggleCamera}
-          >
+          <button type="button" className="studio-btn-primary" onClick={onToggleCamera}>
             <CameraIcon size={15} />
             <span>开启手势摄像头 (C)</span>
           </button>
@@ -420,13 +453,14 @@ export function GestureController({
       <div className="cam-header">
         <span className={`cam-dot ${inFrameHands > 0 ? 'is-locked' : ''}`} />
         <span className="cam-title">{hudBadge}</span>
+        {threadTag && <span className="cam-thread-tag">{threadTag}</span>}
         <button
           type="button"
           className="cam-mini-btn"
           onClick={onToggleMirror}
           title="切换水平镜像"
         >
-          {mirrorCamera ? '镜像开' : '原向'}
+          {mirrorCamera ? '镜像' : '原向'}
         </button>
         <button
           type="button"

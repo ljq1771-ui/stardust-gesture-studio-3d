@@ -22,7 +22,6 @@ export interface GestureAnalysisResult {
   steerLabel: string;
   butterflyFlapY: number | null;
   gestureLabel: string;
-  /** Indices of the hands locked as the primary foreground actor (ignores background passersby) */
   lockedIndices: number[];
 }
 
@@ -30,15 +29,22 @@ function dist2D(a: Landmark, b: Landmark): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-function getHandScale(lm: Landmark[]): number {
+/**
+ * Palm-Size Normalization reference scale (distance from wrist[0] to middle_mcp[9]).
+ * Makes all gesture distance thresholds 100% invariant to how close/far the user sits!
+ */
+function getPalmSize(lm: Landmark[]): number {
+  return Math.max(0.045, dist2D(lm[0], lm[9]));
+}
+
+function getHandProminenceScale(lm: Landmark[]): number {
   return dist2D(lm[0], lm[9]) + dist2D(lm[5], lm[17]) * 0.5;
 }
 
 /**
  * Crowd-proof Primary Actor Lock:
- * When 3+ hands appear (e.g. passersby behind the player in a mall/expo),
- * lock onto the single closest, most centered foreground player (1 or 2 hands)
- * and ignore smaller background hands.
+ * Selects the single closest, most centered foreground player (1 or 2 hands)
+ * and filters out background passersby.
  */
 export function selectPrimaryActorHands(allHands: HandFrameInput[]): {
   hands: HandFrameInput[];
@@ -48,7 +54,7 @@ export function selectPrimaryActorHands(allHands: HandFrameInput[]): {
   if (allHands.length === 1) return { hands: allHands, lockedIndices: [0] };
 
   const scored = allHands.map((hand, index) => {
-    const scale = getHandScale(hand.landmarks);
+    const scale = getHandProminenceScale(hand.landmarks);
     const centerPenalty = Math.abs(hand.landmarks[0].x - 0.5) * 0.35;
     return {
       hand,
@@ -61,13 +67,12 @@ export function selectPrimaryActorHands(allHands: HandFrameInput[]): {
   scored.sort((a, b) => b.score - a.score);
   const anchor = scored[0];
 
-  // Find a compatible partner hand belonging to the same foreground person
   let partner: (typeof scored)[number] | null = null;
   for (let i = 1; i < scored.length; i++) {
     const cand = scored[i];
     const scaleRatio = cand.scale / Math.max(0.01, anchor.scale);
-    const wristGap = dist2D(anchor.hand.landmarks[0], cand.hand.landmarks[0]);
-    if (scaleRatio >= 0.55 && scaleRatio <= 1.75 && wristGap < 0.72) {
+    const wristGapNorm = dist2D(anchor.hand.landmarks[0], cand.hand.landmarks[0]) / Math.max(0.05, anchor.scale);
+    if (scaleRatio >= 0.52 && scaleRatio <= 1.85 && wristGapNorm < 5.2) {
       partner = cand;
       break;
     }
@@ -115,7 +120,7 @@ function isFingerExtended3D(
   mcpIdx: number,
   pipIdx: number,
   tipIdx: number,
-  cosThreshold = 0.58,
+  cosThreshold = 0.56,
 ): boolean {
   const cos = fingerStraightCos3D(lm, mcpIdx, pipIdx, tipIdx);
   const dTip = dist2D(lm[0], lm[tipIdx]);
@@ -132,15 +137,15 @@ function isFingerCurled3D(
   const cos = fingerStraightCos3D(lm, mcpIdx, pipIdx, tipIdx);
   const dTip = dist2D(lm[0], lm[tipIdx]);
   const dPip = dist2D(lm[0], lm[pipIdx]);
-  return cos < 0.35 || dTip < dPip * 1.08;
+  return cos < 0.36 || dTip < dPip * 1.08;
 }
 
 function getFingerStates(lm: Landmark[]) {
   return {
-    index: isFingerExtended3D(lm, 5, 6, 8, 0.52),
-    middle: isFingerExtended3D(lm, 9, 10, 12, 0.58),
-    ring: isFingerExtended3D(lm, 13, 14, 16, 0.58),
-    pinky: isFingerExtended3D(lm, 17, 18, 20, 0.55),
+    index: isFingerExtended3D(lm, 5, 6, 8, 0.5),
+    middle: isFingerExtended3D(lm, 9, 10, 12, 0.56),
+    ring: isFingerExtended3D(lm, 13, 14, 16, 0.56),
+    pinky: isFingerExtended3D(lm, 17, 18, 20, 0.52),
     middleCurled: isFingerCurled3D(lm, 9, 10, 12),
     ringCurled: isFingerCurled3D(lm, 13, 14, 16),
     pinkyCurled: isFingerCurled3D(lm, 17, 18, 20),
@@ -174,7 +179,7 @@ export function analyzeHands(
     steerY: 0,
     steerLabel: '',
     butterflyFlapY: null,
-    gestureLabel: hands.length === 0 ? '等待观众入场' : '已锁定主控观众',
+    gestureLabel: hands.length === 0 ? '请将手举入虚线框内' : '已锁定主控手势',
     lockedIndices,
   };
 
@@ -183,7 +188,7 @@ export function analyzeHands(
   const toScreenX = (rawX: number) => (mirrorX ? 1 - rawX : rawX);
 
   // -----------------------------------------------------------------------
-  // 1. Two-Hand Iconic Gestures
+  // 1. Palm-Normalized Two-Hand Iconic Gestures (scale-invariant at any distance!)
   // -----------------------------------------------------------------------
   if (hands.length >= 2) {
     const sorted = [...hands].sort(
@@ -192,13 +197,17 @@ export function analyzeHands(
     const left = sorted[0].landmarks;
     const right = sorted[1].landmarks;
 
+    // Average palm scale across both hands
+    const palm = (getPalmSize(left) + getPalmSize(right)) * 0.5;
+
     const lFingers = getFingerStates(left);
     const rFingers = getFingerStates(right);
 
-    const thumbTipDist = dist2D(left[4], right[4]);
-    const thumbMcpDist = dist2D(left[2], right[2]);
-    const indexTipDist = dist2D(left[8], right[8]);
-    const wristDist = dist2D(left[0], right[0]);
+    // All distances expressed in palm-size multiples (invariant to camera distance!)
+    const thumbTipNorm = dist2D(left[4], right[4]) / palm;
+    const thumbMcpNorm = dist2D(left[2], right[2]) / palm;
+    const indexTipNorm = dist2D(left[8], right[8]) / palm;
+    const wristNorm = dist2D(left[0], right[0]) / palm;
 
     const leftExtCount =
       Number(lFingers.index) +
@@ -211,24 +220,24 @@ export function analyzeHands(
       Number(rFingers.ring) +
       Number(rFingers.pinky);
 
-    // 1. TWO-HAND HEART
+    // 1. TWO-HAND HEART (🫶): index tips meet at top AND thumb tips meet below
     const avgIndexY = (left[8].y + right[8].y) * 0.5;
     const avgThumbY = (left[4].y + right[4].y) * 0.5;
     if (
-      indexTipDist < 0.145 &&
-      thumbTipDist < 0.165 &&
-      avgIndexY < avgThumbY - 0.025 &&
-      wristDist > 0.09
+      indexTipNorm < 1.05 &&
+      thumbTipNorm < 1.2 &&
+      (avgThumbY - avgIndexY) / palm > 0.18 &&
+      wristNorm > 0.65
     ) {
       return {
         ...empty,
         shapeCandidate: 'heart',
         shapeSource: 'two-hand',
-        gestureLabel: '双手比心 · 炽热爱心',
+        gestureLabel: '双手比心 · 实心粒子爱心',
       };
     }
 
-    // 2. TWO-HAND CLOSED FIST → Christmas Tree
+    // 2. TWO-HAND CLOSED FIST (✊✊) → Christmas Tree
     const leftIsFist =
       (sorted[0].categoryName === 'Closed_Fist' && sorted[0].categoryScore > 0.5) ||
       (!lFingers.index && lFingers.middleCurled && lFingers.ringCurled && lFingers.pinkyCurled);
@@ -245,25 +254,19 @@ export function analyzeHands(
       };
     }
 
-    // 3. TWO-HAND BUTTERFLY
+    // 3. TWO-HAND BUTTERFLY (🦋): thumbs or wrists meet in center, wings splay outward left & right
     const lCenterX = toScreenX(left[0].x);
     const rCenterX = toScreenX(right[0].x);
     const lWingTipX = toScreenX(left[12].x);
     const rWingTipX = toScreenX(right[12].x);
 
-    const thumbsOrWristsClose =
-      thumbTipDist < 0.21 || thumbMcpDist < 0.23 || wristDist < 0.25;
-    const wingsSpreadOutward =
-      lWingTipX < lCenterX + 0.035 &&
-      rWingTipX > rCenterX - 0.035 &&
-      rWingTipX - lWingTipX > 0.24;
+    const centerClose = thumbTipNorm < 1.55 || thumbMcpNorm < 1.65 || wristNorm < 1.8;
+    const wingsOutward =
+      lWingTipX < lCenterX + palm * 0.3 &&
+      rWingTipX > rCenterX - palm * 0.3 &&
+      (rWingTipX - lWingTipX) / palm > 1.75;
 
-    if (
-      thumbsOrWristsClose &&
-      wingsSpreadOutward &&
-      leftExtCount >= 2 &&
-      rightExtCount >= 2
-    ) {
+    if (centerClose && wingsOutward && leftExtCount >= 2 && rightExtCount >= 2) {
       const avgFlapY = (left[12].y + right[12].y + left[8].y + right[8].y) * 0.25;
       return {
         ...empty,
@@ -274,14 +277,14 @@ export function analyzeHands(
       };
     }
 
-    // 4. TWO-HAND LOTUS FLOWER
-    const bothPointingUp =
-      left[12].y < left[0].y - 0.11 && right[12].y < right[0].y - 0.11;
-    const tipsOpenWiderThanWrists = indexTipDist > wristDist * 1.15 && indexTipDist > 0.14;
+    // 4. TWO-HAND LOTUS FLOWER (🪷): wrists close at bottom, fingers open upward like a chalice
+    const bothUp =
+      (left[0].y - left[12].y) / palm > 0.75 && (right[0].y - right[12].y) / palm > 0.75;
     if (
-      wristDist < 0.18 &&
-      bothPointingUp &&
-      tipsOpenWiderThanWrists &&
+      wristNorm < 1.35 &&
+      bothUp &&
+      indexTipNorm > wristNorm * 1.12 &&
+      indexTipNorm > 1.0 &&
       leftExtCount >= 3 &&
       rightExtCount >= 3
     ) {
@@ -293,11 +296,11 @@ export function analyzeHands(
       };
     }
 
-    // 5. BOTH HANDS RAISED HIGH OPEN PALMS → Brand Signature Logo/Text
+    // 5. BOTH HANDS RAISED HIGH OPEN PALMS → Brand Signature
     if (
-      left[12].y < 0.28 &&
-      right[12].y < 0.28 &&
-      wristDist > 0.24 &&
+      left[12].y < 0.3 &&
+      right[12].y < 0.3 &&
+      wristNorm > 1.6 &&
       leftExtCount >= 4 &&
       rightExtCount >= 4
     ) {
@@ -315,6 +318,7 @@ export function analyzeHands(
   // -----------------------------------------------------------------------
   const primary = hands[0];
   const lm = primary.landmarks;
+  const palm = getPalmSize(lm);
   const f = getFingerStates(lm);
   const cat = primary.categoryName;
   const score = primary.categoryScore;
@@ -327,13 +331,13 @@ export function analyzeHands(
     let rawDy = -(lm[8].y - lm[5].y);
     let len = Math.hypot(rawDx, rawDy);
 
-    if (len < 0.04) {
+    if (len < palm * 0.32) {
       rawDx = signX * (lm[8].x - lm[0].x);
       rawDy = -(lm[8].y - lm[0].y);
       len = Math.hypot(rawDx, rawDy);
     }
 
-    if (len > 0.035) {
+    if (len > palm * 0.28) {
       const nx = rawDx / len;
       const ny = rawDy / len;
       const label = describeDirection(nx, ny);
@@ -348,9 +352,9 @@ export function analyzeHands(
     }
   }
 
-  const pinchDist = dist2D(lm[4], lm[8]);
-  const handScale = Math.max(0.08, dist2D(lm[0], lm[9]));
-  if (pinchDist / handScale < 0.42 && f.middle && f.ring && f.pinky) {
+  // Palm-normalized OK sign → Saturn Ring
+  const pinchNorm = dist2D(lm[4], lm[8]) / palm;
+  if (pinchNorm < 0.44 && f.middle && f.ring && f.pinky) {
     return {
       ...empty,
       shapeCandidate: 'saturn',
@@ -374,7 +378,7 @@ export function analyzeHands(
     return {
       ...empty,
       actionCandidate: 'firework',
-      gestureLabel: '点赞 · 绽放烟花',
+      gestureLabel: '点赞 · 绽放金丝烟花',
     };
   }
 

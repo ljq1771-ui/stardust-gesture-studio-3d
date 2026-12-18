@@ -99,6 +99,10 @@ export interface ControlRefs {
   lastActivityMs: number;
   /** True when idle Attract Mode is cruising the butterfly */
   attractCruising: boolean;
+  /** Live telemetry for HUD & Performance Monitor */
+  fps: number;
+  inferMs: number;
+  visionThread: 'Idle' | 'Worker' | 'Main';
   /** Current world position of the morphed particle assembly */
   entityPos: [number, number, number];
   entitySpeed: number;

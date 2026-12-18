@@ -132,22 +132,26 @@ const VERTEX_SHADER = /* glsl */ `
   }
 
   void main() {
-    float t = smoothstep(0.0, 1.0, uMorph);
+    // Per-particle staggered morphing (Three.js Morph pattern):
+    // Particles cascade organically in waves rather than moving in robotic lockstep
+    float delay = aToMeta.z * 0.34;
+    float t = smoothstep(delay, delay + 0.66, uMorph);
 
     vec3 pFrom = animateShape(position, aFromMeta, uFromShape, uTime);
     vec3 pTo = animateShape(aToPos, aToMeta, uToShape, uTime);
 
     vec3 pos = mix(pFrom, pTo, t);
 
-    // Magical swirling stardust vortex mid-morph
+    // Magical swirling stardust vortex & curl wave mid-morph
     float mid = sin(t * 3.14159265);
     if (mid > 0.001) {
-      float swirlAngle = mid * (1.42 + aToMeta.z * 0.95);
+      float swirlAngle = mid * (1.48 + aToMeta.z * 1.05);
       float cs = cos(swirlAngle);
       float ss = sin(swirlAngle);
       pos.xz = mat2(cs, -ss, ss, cs) * pos.xz;
       vec3 dir = normalize(pos + vec3(0.0001, 0.0001, 0.0001));
-      pos += dir * mid * (1.15 + aToMeta.z * 1.45);
+      pos += dir * mid * (1.2 + aToMeta.z * 1.55);
+      pos.y += sin(pos.x * 0.6 + uTime * 3.0) * mid * 0.45;
     }
 
     vec3 baseCol = mix(aFromCol, aToCol, t);
@@ -308,20 +312,30 @@ export function ParticleMorphSystem({
     const fMeta = fromMetaAttr.array as Float32Array;
     const tMeta = toMetaAttr.array as Float32Array;
 
+    // Exact per-particle staggered snapshot so rapid mid-morph switching NEVER pops!
     const p = Math.min(1, Math.max(0, st.progress));
-    const smoothT = p * p * (3 - 2 * p);
-    if (smoothT >= 0.999) {
+    if (p >= 0.999) {
       fPos.set(tPos);
       fCol.set(tCol);
       fMeta.set(tMeta);
       st.fromShape = st.toShape;
     } else {
-      for (let i = 0; i < fPos.length; i++) {
-        fPos[i] = fPos[i] + (tPos[i] - fPos[i]) * smoothT;
-        fCol[i] = fCol[i] + (tCol[i] - fCol[i]) * smoothT;
-        fMeta[i] = fMeta[i] + (tMeta[i] - fMeta[i]) * smoothT;
+      for (let i = 0; i < particleCount; i++) {
+        const i3 = i * 3;
+        const delay = tMeta[i3 + 2] * 0.34;
+        const u = Math.min(1, Math.max(0, (p - delay) / 0.66));
+        const localT = u * u * (3 - 2 * u);
+        fPos[i3] = fPos[i3] + (tPos[i3] - fPos[i3]) * localT;
+        fPos[i3 + 1] = fPos[i3 + 1] + (tPos[i3 + 1] - fPos[i3 + 1]) * localT;
+        fPos[i3 + 2] = fPos[i3 + 2] + (tPos[i3 + 2] - fPos[i3 + 2]) * localT;
+        fCol[i3] = fCol[i3] + (tCol[i3] - fCol[i3]) * localT;
+        fCol[i3 + 1] = fCol[i3 + 1] + (tCol[i3 + 1] - fCol[i3 + 1]) * localT;
+        fCol[i3 + 2] = fCol[i3 + 2] + (tCol[i3 + 2] - fCol[i3 + 2]) * localT;
+        fMeta[i3] = fMeta[i3] + (tMeta[i3] - fMeta[i3]) * localT;
+        fMeta[i3 + 1] = fMeta[i3 + 1] + (tMeta[i3 + 1] - fMeta[i3 + 1]) * localT;
+        fMeta[i3 + 2] = fMeta[i3 + 2] + (tMeta[i3 + 2] - fMeta[i3 + 2]) * localT;
       }
-      st.fromShape = smoothT > 0.5 ? st.toShape : st.fromShape;
+      st.fromShape = p > 0.5 ? st.toShape : st.fromShape;
     }
 
     tPos.set(targetData.positions);

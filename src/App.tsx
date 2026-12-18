@@ -73,6 +73,7 @@ export function App() {
 
   const [steerHintLive, setSteerHintLive] = useState('');
   const [actorLocked, setActorLocked] = useState(false);
+  const [perfStats, setPerfStats] = useState({ fps: 60, inferMs: 0, thread: 'Idle' as 'Idle' | 'Worker' | 'Main' });
   const [holdInfo, setHoldInfo] = useState<{ shape: ShapeId | null; ratio: number }>({
     shape: null,
     ratio: 0,
@@ -110,6 +111,9 @@ export function App() {
     holdRatio: 0,
     lastActivityMs: performance.now(),
     attractCruising: false,
+    fps: 60,
+    inferMs: 0,
+    visionThread: 'Idle',
     entityPos: [0, 0, 0],
     entitySpeed: 0,
   });
@@ -161,6 +165,11 @@ export function App() {
       const text = c.steerActive ? c.steerText : '';
       setSteerHintLive((prev) => (prev === text ? prev : text));
       setActorLocked((prev) => (prev === c.primaryActorLocked ? prev : c.primaryActorLocked));
+      setPerfStats((prev) =>
+        prev.fps === c.fps && prev.inferMs === c.inferMs && prev.thread === c.visionThread
+          ? prev
+          : { fps: c.fps, inferMs: c.inferMs, thread: c.visionThread },
+      );
       setHoldInfo((prev) =>
         prev.shape === c.holdShape && Math.abs(prev.ratio - c.holdRatio) < 0.03
           ? prev
@@ -500,6 +509,16 @@ export function App() {
               <span className={`topbar-dot ${actorLocked ? 'is-locked' : ''}`} />
               <span>{displayShapeName}</span>
               {steerHintLive && <strong className="topbar-steer">{steerHintLive}</strong>}
+            </div>
+
+            <div className="topbar-perf-pill" title="实时 WebGL 渲染帧率与视觉推理线程监控">
+              <span>{perfStats.fps} FPS</span>
+              <span>{Math.round(particleCount / 1000)}K</span>
+              {perfStats.thread !== 'Idle' && (
+                <span className="topbar-perf-worker">
+                  {perfStats.thread} {perfStats.inferMs}ms
+                </span>
+              )}
             </div>
           </div>
 

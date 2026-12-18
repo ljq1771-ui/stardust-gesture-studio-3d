@@ -32,6 +32,7 @@ function ResponsiveCameraRig({
   onCanvasReady?: (canvas: HTMLCanvasElement) => void;
 }) {
   const controlsRef = useRef<OrbitControlsImpl>(null);
+  const fpsAccRef = useRef({ frames: 0, elapsed: 0 });
   const { camera, size, gl } = useThree();
 
   useEffect(() => {
@@ -46,6 +47,16 @@ function ResponsiveCameraRig({
   }, [camera, size.width, size.height]);
 
   useFrame((_, rawDelta) => {
+    // Zero-allocation FPS meter updated every 0.5s
+    const acc = fpsAccRef.current;
+    acc.frames += 1;
+    acc.elapsed += rawDelta;
+    if (acc.elapsed >= 0.5) {
+      controlRef.current.fps = Math.round(acc.frames / acc.elapsed);
+      acc.frames = 0;
+      acc.elapsed = 0;
+    }
+
     const dt = Math.min(rawDelta, 0.05);
     const controls = controlsRef.current;
     if (!controls) return;
