@@ -172,11 +172,15 @@ const VERTEX_SHADER = /* glsl */ `
       : 0.78 + 0.36 * sin(uTime * (2.2 + aToMeta.z * 3.6) + aToMeta.z * 31.415);
 
     vColor = tinted * (twinkle + mid * 0.38);
-    // For portraits, soften additive stardust into a delicate aura once converged
-    // so the 65K NormalBlending HD PortraitCloud3D reveals razor-sharp dark pupils & lashes!
-    float portraitAuraFade = mix(0.92, 0.22, smoothstep(0.55, 1.0, t));
+    // For portraits, let interior additive stardust recede cleanly once the 2.5D relief mesh
+    // materializes, while keeping a delicate sparkling stardust halo around the outer perimeter!
+    float radialHalo = smoothstep(3.4, 6.2, length(pTo.xy));
+    float settledPortraitAlpha = mix(0.08, 0.46, radialHalo);
+    float portraitAuraFade = mix(0.95, settledPortraitAlpha, smoothstep(0.45, 0.96, t));
     vAlpha = isPortrait ? (aToMeta.y > 0.01 ? portraitAuraFade : 0.0) : (0.84 + 0.16 * twinkle);
-    vGlint = isPortrait ? 0.0 : step(0.78, aToMeta.z) * (0.65 + 0.35 * twinkle);
+    vGlint = isPortrait
+      ? radialHalo * step(0.84, aToMeta.z) * 0.55
+      : step(0.78, aToMeta.z) * (0.65 + 0.35 * twinkle);
 
     vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
     gl_Position = projectionMatrix * mvPosition;

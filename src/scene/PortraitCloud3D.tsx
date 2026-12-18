@@ -3,47 +3,180 @@ import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import type { BrandAssetConfig, ControlRefs, ShapeId } from '../types';
 
-const PORTRAIT_VERT = /* glsl */ `
-  attribute vec3 aColor;
-  attribute float aAlpha;
-
-  uniform float uOpacity;
+const RELIEF_VERT = /* glsl */ `
+  uniform sampler2D uDepthMap;
+  uniform float uRelief;
   uniform float uTime;
-  uniform float uPointScale;
+  uniform float uDissolve;
 
-  varying vec3 vColor;
-  varying float vAlpha;
+  varying vec2 vUv;
+  varying vec3 vNormalView;
+  varying vec3 vViewPos;
+  varying float vDepth;
+  varying float vDissolveLift;
+
+  float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+  }
+
+  float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+  }
 
   void main() {
-    vec3 pos = position;
-    // Ultra-gentle holographic float so 3D relief feels alive without blurring features
-    pos.z += sin(uTime * 1.1 + pos.x * 0.25) * 0.05;
+    vUv = uv;
+    float depth = texture2D(uDepthMap, uv).r;
+    vDepth = depth;
 
-    vColor = aColor;
-    vAlpha = aAlpha * uOpacity;
+    // Smooth central-difference normal from the blurred sculptural depth map
+    float eps = 0.012;
+    float dL = texture2D(uDepthMap, uv - vec2(eps, 0.0)).r;
+    float dR = texture2D(uDepthMap, uv + vec2(eps, 0.0)).r;
+    float dD = texture2D(uDepthMap, uv - vec2(0.0, eps)).r;
+    float dU = texture2D(uDepthMap, uv + vec2(0.0, eps)).r;
+
+    float reliefAmp = uRelief * 1.65;
+    vec3 localNormal = normalize(vec3(
+      (dL - dR) * reliefAmp * 2.4,
+      (dD - dU) * reliefAmp * 2.4,
+      1.0
+    ));
+
+    vec3 pos = position;
+    // Sculptural 2.5D bas-relief displacement + ultra-subtle holographic float
+    pos.z += (depth - 0.42) * reliefAmp;
+    pos.z += sin(uTime * 1.1 + pos.x * 0.25) * 0.04;
+
+    // Edge-to-center stardust peel & outward drift right as dissolve sweeps across
+    vec2 centered = (uv - 0.5) * 2.0;
+    float radial = clamp(length(centered * vec2(0.95, 0.92)), 0.0, 1.2);
+    float n = vnoise(uv * 5.5) * 0.65 + vnoise(uv * 11.0) * 0.35;
+    float field = (1.0 - smoothstep(0.08, 1.05, radial)) * 0.54 + n * 0.46;
+
+    float peel = smoothstep(field - 0.22, field + 0.06, uDissolve);
+    vDissolveLift = peel;
+
+    if (peel > 0.001) {
+      float swirlAng = peel * 2.4 + n * 3.14;
+      vec2 radialDir = normalize(centered + vec2(0.0001));
+      pos.xy += (radialDir * 1.15 + vec2(cos(swirlAng), sin(swirlAng)) * 0.65) * peel * peel;
+      pos.z += (0.8 + n * 1.9) * peel * peel;
+    }
 
     vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+    vViewPos = -mvPosition.xyz;
+    vNormalView = normalize(normalMatrix * localNormal);
     gl_Position = projectionMatrix * mvPosition;
-
-    // Crisp micro-dot sizing: small enough to keep eyelashes & pupils razor-sharp,
-    // large enough to form a cohesive velvety portrait!
-    gl_PointSize = clamp(uPointScale / max(1.0, -mvPosition.z), 1.8, 12.0);
   }
 `;
 
-const PORTRAIT_FRAG = /* glsl */ `
-  varying vec3 vColor;
-  varying float vAlpha;
+const RELIEF_FRAG = /* glsl */ `
+  uniform sampler2D uColorMap;
+  uniform float uHasAlpha;
+  uniform float uDissolve;
+  uniform float uTime;
+  uniform vec3 uAccentColor;
+
+  varying vec2 vUv;
+  varying vec3 vNormalView;
+  varying vec3 vViewPos;
+  varying float vDepth;
+  varying float vDissolveLift;
+
+  float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+  }
+
+  float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+  }
+
+  float fbm(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 3; i++) {
+      v += a * vnoise(p);
+      p = p * 2.03 + vec2(17.1, 31.7);
+      a *= 0.5;
+    }
+    return v;
+  }
 
   void main() {
-    if (vAlpha < 0.01) discard;
-    vec2 uv = gl_PointCoord - vec2(0.5);
-    float d = length(uv);
-    if (d > 0.5) discard;
+    if (uDissolve >= 0.995) discard;
 
-    // Crisp anti-aliased circular micro-dot (no blurry bokeh washout!)
-    float disc = smoothstep(0.5, 0.22, d);
-    gl_FragColor = vec4(vColor, disc * vAlpha);
+    vec4 tex = texture2D(uColorMap, vUv);
+
+    // Organic borderless oval feathering for opaque photos; exact silhouette for transparent PNGs
+    vec2 centered = (vUv - 0.5) * 2.0;
+    float ovalDist = length(centered * vec2(0.96, 0.93));
+    float ovalMask = 1.0 - smoothstep(0.74, 0.98, ovalDist);
+    float baseAlpha = uHasAlpha > 0.5 ? tex.a : (tex.a * ovalMask);
+    if (baseAlpha < 0.02) discard;
+
+    // Noise-driven edge-to-center stardust dissolve & materialize field
+    float n = fbm(vUv * 6.2 + vec2(0.0, uTime * 0.06));
+    float sparkleNoise = vnoise(vUv * 38.0 + vec2(uTime * 0.5, -uTime * 0.35));
+    float edgeOrder = 1.0 - smoothstep(0.06, 1.02, ovalDist);
+    float field = edgeOrder * 0.52 + n * 0.48;
+
+    // Map uDissolve [0..1] cleanly across the entire [0..1] field with margin
+    float threshold = mix(-0.16, 1.12, uDissolve);
+    float diff = field - threshold;
+    if (diff < 0.0) discard;
+
+    // Soft anti-aliased cut along the dissolve frontier
+    float dissolveAlpha = smoothstep(0.0, 0.045, diff);
+
+    // 3D sculptural bas-relief lighting (preserves 100% photo-crisp dark pupils & lashes!)
+    vec3 N = normalize(vNormalView);
+    vec3 V = normalize(vViewPos);
+    vec3 L = normalize(vec3(0.45, 0.65, 1.0));
+    float diffLight = dot(N, L) * 0.5 + 0.5;
+    float reliefShade = mix(0.88, 1.08, diffLight);
+
+    // Grazing Fresnel holographic rim + subtle silk light sweep across 3D contours
+    float fresnel = pow(1.0 - max(0.0, dot(N, V)), 2.8);
+    float sweep = pow(max(0.0, sin(vUv.x * 4.5 - vUv.y * 2.8 - uTime * 0.85)), 12.0);
+
+    vec3 goldTint = mix(vec3(1.0, 0.84, 0.46), uAccentColor, 0.38);
+
+    // Keep portrait base RGB gently below Bloom threshold (0.68) so skin & eyes stay razor-sharp
+    vec3 col = tex.rgb * 0.84 * reliefShade;
+    // Delicate iridescent rim along sculptural contours & outer feather edge
+    float perimeterGlow = (1.0 - smoothstep(0.62, 0.92, ovalDist)) < 0.95
+      ? smoothstep(0.62, 0.86, ovalDist) * (1.0 - smoothstep(0.86, 0.98, ovalDist))
+      : 0.0;
+    col += goldTint * (fresnel * 0.24 + sweep * 0.08 + perimeterGlow * 0.32 * (1.0 - uHasAlpha));
+
+    // Luminous molten-gold stardust wavefront right along the active dissolve/materialize edge!
+    float burnBand = (1.0 - smoothstep(0.0, 0.15, diff)) * smoothstep(0.005, 0.08, uDissolve);
+    float emberSpark = smoothstep(0.45, 0.92, sparkleNoise) * burnBand;
+    // Exceeds Bloom threshold (0.68) ONLY on the thin burning stardust frontier!
+    col += goldTint * burnBand * (1.55 + emberSpark * 1.45);
+
+    float finalAlpha = baseAlpha * dissolveAlpha;
+    if (finalAlpha < 0.015) discard;
+
+    gl_FragColor = vec4(col, finalAlpha);
   }
 `;
 
@@ -57,44 +190,161 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
+interface ReliefAssets {
+  geometry: THREE.PlaneGeometry;
+  colorTex: THREE.CanvasTexture;
+  depthTex: THREE.CanvasTexture;
+  hasAlpha: boolean;
+}
+
+function buildReliefAssets(img: HTMLImageElement): ReliefAssets {
+  const aspect = Math.max(0.45, Math.min(2.4, img.width / Math.max(1, img.height)));
+  const maxDim = 1024;
+  const texW = aspect >= 1 ? Math.min(maxDim, Math.max(256, img.width)) : Math.round(Math.min(maxDim, Math.max(256, img.height)) * aspect);
+  const texH = Math.max(128, Math.round(texW / aspect));
+
+  // 1. Full-resolution crisp photographic color texture
+  const colorCanvas = document.createElement('canvas');
+  colorCanvas.width = texW;
+  colorCanvas.height = texH;
+  const cCtx = colorCanvas.getContext('2d');
+  if (cCtx) {
+    cCtx.imageSmoothingEnabled = true;
+    cCtx.imageSmoothingQuality = 'high';
+    cCtx.clearRect(0, 0, texW, texH);
+    cCtx.drawImage(img, 0, 0, texW, texH);
+  }
+
+  const colorTex = new THREE.CanvasTexture(colorCanvas);
+  colorTex.colorSpace = THREE.SRGBColorSpace;
+  colorTex.minFilter = THREE.LinearMipmapLinearFilter;
+  colorTex.magFilter = THREE.LinearFilter;
+  colorTex.generateMipmaps = true;
+  colorTex.needsUpdate = true;
+
+  // 2. Smooth 128x128 sculptural depth map (luminance + gentle convex portrait dome + Gaussian blur)
+  // Blurring prevents spiky artifacts on eyelashes/hair while sculpting smooth 3D cheeks, nose & forehead
+  const dSize = 128;
+  const rawCanvas = document.createElement('canvas');
+  rawCanvas.width = dSize;
+  rawCanvas.height = dSize;
+  const rCtx = rawCanvas.getContext('2d');
+
+  let hasAlpha = false;
+  if (rCtx) {
+    rCtx.clearRect(0, 0, dSize, dSize);
+    rCtx.drawImage(img, 0, 0, dSize, dSize);
+    const imgData = rCtx.getImageData(0, 0, dSize, dSize);
+    const d = imgData.data;
+
+    let transparentCount = 0;
+    const total = dSize * dSize;
+    for (let i = 0; i < total; i++) {
+      if (d[i * 4 + 3] < 40) transparentCount++;
+    }
+    hasAlpha = transparentCount > total * 0.05;
+
+    for (let y = 0; y < dSize; y++) {
+      const ny = (y / (dSize - 1) - 0.5) * 2;
+      for (let x = 0; x < dSize; x++) {
+        const nx = (x / (dSize - 1) - 0.5) * 2;
+        const idx = (y * dSize + x) * 4;
+        const a = d[idx + 3] / 255;
+        const lum = (d[idx] * 0.299 + d[idx + 1] * 0.587 + d[idx + 2] * 0.114) / 255;
+
+        // Gentle convex oval dome so portraits feel organically sculpted in 3D when tilted
+        const r2 = nx * nx + ny * ny;
+        const dome = Math.max(0, 1 - r2 * 0.85) * 0.36;
+        const depthVal = Math.max(0, Math.min(1, (lum * 0.68 + dome) * a));
+        const byte = Math.round(depthVal * 255);
+
+        d[idx] = byte;
+        d[idx + 1] = byte;
+        d[idx + 2] = byte;
+        d[idx + 3] = 255;
+      }
+    }
+    rCtx.putImageData(imgData, 0, 0);
+  }
+
+  const depthCanvas = document.createElement('canvas');
+  depthCanvas.width = dSize;
+  depthCanvas.height = dSize;
+  const dCtx = depthCanvas.getContext('2d');
+  if (dCtx) {
+    dCtx.filter = 'blur(3.5px)';
+    dCtx.drawImage(rawCanvas, 0, 0);
+    dCtx.filter = 'none';
+  }
+
+  const depthTex = new THREE.CanvasTexture(depthCanvas);
+  depthTex.colorSpace = THREE.NoColorSpace;
+  depthTex.minFilter = THREE.LinearFilter;
+  depthTex.magFilter = THREE.LinearFilter;
+  depthTex.needsUpdate = true;
+
+  // Match exact world dimensions used by autoDesignEngine.ts so morphing stardust aligns 1:1
+  const worldW = aspect >= 1 ? 13.6 : 10.6 * aspect;
+  const worldH = worldW / aspect;
+  const geometry = new THREE.PlaneGeometry(worldW, worldH, 128, 128);
+
+  return { geometry, colorTex, depthTex, hasAlpha };
+}
+
+function disposeReliefAssets(assets: ReliefAssets | null) {
+  if (!assets) return;
+  assets.geometry.dispose();
+  assets.colorTex.dispose();
+  assets.depthTex.dispose();
+}
+
 interface PortraitCloud3DProps {
   activeShape: ShapeId;
   brand: BrandAssetConfig;
+  accentColor?: string;
   controlRef: React.MutableRefObject<ControlRefs>;
 }
 
 /**
- * Dedicated 65,536-particle (256x256) NormalBlending HD 3D Portrait Layer:
- * - NormalBlending renders true dark pupils, eyelashes, eyebrows & lip crevices
- *   (which AdditiveBlending physically cannot do!).
- * - Applies a 3x3 Unsharp Mask before sampling so facial features look photo-crisp.
- * - Smoothly fades in as the morphing stardust converges, and dissolves when switching shapes.
+ * 2.5D Depth-Displaced Holographic Relief Mesh + Noise-Driven Golden Stardust Dissolve Shader:
+ * - Delivers 100% photo-crisp eyes, eyelashes, eyebrows & lips via native high-res texture
+ *   (replacing dot-cloud rendering which physically blurs facial micro-features).
+ * - Smoothly sculpts 3D bas-relief contours with real-time directional & Fresnel rim lighting.
+ * - Materializes & dissolves along an organic molten-gold stardust wavefront synchronized
+ *   with the 26K/40K morphing stardust particles.
  */
 export function PortraitCloud3D({
   activeShape,
   brand,
+  accentColor = '#f5d28c',
   controlRef,
 }: PortraitCloud3DProps) {
   const groupRef = useRef<THREE.Group>(null);
-  const visRef = useRef(0);
+  // uDissolve: 1.0 = completely dissolved into stardust, 0.0 = 100% materialized 2.5D relief
+  const dissolveRef = useRef(1.0);
   const hoverTimeRef = useRef(0);
   const yawRef = useRef(0);
   const pitchRef = useRef(0);
 
-  const [geometry, setGeometry] = useState<THREE.BufferGeometry | null>(null);
+  const [assets, setAssets] = useState<ReliefAssets | null>(null);
 
   const material = useMemo(
     () =>
       new THREE.ShaderMaterial({
-        vertexShader: PORTRAIT_VERT,
-        fragmentShader: PORTRAIT_FRAG,
+        vertexShader: RELIEF_VERT,
+        fragmentShader: RELIEF_FRAG,
         transparent: true,
         depthWrite: false,
+        side: THREE.DoubleSide,
         blending: THREE.NormalBlending,
         uniforms: {
-          uOpacity: { value: 0 },
+          uColorMap: { value: null },
+          uDepthMap: { value: null },
+          uHasAlpha: { value: 0.0 },
+          uRelief: { value: 1.1 },
+          uDissolve: { value: 1.0 },
           uTime: { value: 0 },
-          uPointScale: { value: 68.0 },
+          uAccentColor: { value: new THREE.Color('#f5d28c') },
         },
       }),
     [],
@@ -105,11 +355,20 @@ export function PortraitCloud3D({
   }, [material]);
 
   useEffect(() => {
+    material.uniforms.uAccentColor.value.set(accentColor);
+  }, [accentColor, material]);
+
+  useEffect(() => {
+    const relief = Math.max(0.2, Math.min(2.0, brand.depthRelief || 1.1));
+    material.uniforms.uRelief.value = relief;
+  }, [brand.depthRelief, material]);
+
+  useEffect(() => {
     let cancelled = false;
 
     if (brand.mode !== 'image' || !brand.imageDataUrl) {
-      setGeometry((prev) => {
-        prev?.dispose();
+      setAssets((prev) => {
+        disposeReliefAssets(prev);
         return null;
       });
       return;
@@ -119,102 +378,21 @@ export function PortraitCloud3D({
       try {
         const img = await loadImage(brand.imageDataUrl!);
         if (cancelled) return;
-
-        const aspect = Math.max(0.45, Math.min(2.4, img.width / Math.max(1, img.height)));
-        const targetTotal = 65536; // 256 x 256 ultra-crisp micro-dot resolution!
-        const cols = Math.max(64, Math.floor(Math.sqrt(targetTotal * aspect)));
-        const rows = Math.max(64, Math.floor(targetTotal / cols));
-
-        const canvas = document.createElement('canvas');
-        canvas.width = cols;
-        canvas.height = rows;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-
-        ctx.clearRect(0, 0, cols, rows);
-        ctx.drawImage(img, 0, 0, cols, rows);
-        const src = ctx.getImageData(0, 0, cols, rows).data;
-
-        // Check transparency
-        const total = cols * rows;
-        let transparentCount = 0;
-        for (let i = 0; i < total; i++) {
-          if (src[i * 4 + 3] < 40) transparentCount++;
+        const nextAssets = buildReliefAssets(img);
+        if (cancelled) {
+          disposeReliefAssets(nextAssets);
+          return;
         }
-        const hasTransparency = transparentCount > total * 0.05;
+        material.uniforms.uColorMap.value = nextAssets.colorTex;
+        material.uniforms.uDepthMap.value = nextAssets.depthTex;
+        material.uniforms.uHasAlpha.value = nextAssets.hasAlpha ? 1.0 : 0.0;
+        // Start from dissolved state so newly uploaded image sweeps in with golden stardust!
+        dissolveRef.current = 1.0;
+        material.uniforms.uDissolve.value = 1.0;
 
-        // Fast 3x3 Unsharp Mask (sharpens eyes, lashes, brows, nose & lips!)
-        const sharpAmount = 0.52;
-        const positions: number[] = [];
-        const colors: number[] = [];
-        const alphas: number[] = [];
-
-        const worldW = aspect >= 1 ? 13.6 : 10.6 * aspect;
-        const worldH = worldW / aspect;
-        const relief = Math.max(0.2, Math.min(2.0, brand.depthRelief || 1.1));
-
-        for (let r = 0; r < rows; r++) {
-          const vNorm = r / Math.max(1, rows - 1);
-          const wy = (0.5 - vNorm) * worldH;
-          const ny = (vNorm - 0.5) * 2;
-
-          for (let c = 0; c < cols; c++) {
-            const idx = r * cols + c;
-            const p4 = idx * 4;
-            const a = src[p4 + 3] / 255;
-            if (a < 0.08) continue;
-
-            const uNorm = c / Math.max(1, cols - 1);
-            const wx = (uNorm - 0.5) * worldW;
-            const nx = (uNorm - 0.5) * 2;
-
-            let edgeFade = a;
-            if (!hasTransparency) {
-              const ovalDist = Math.hypot(nx * 0.94, ny * 0.92);
-              edgeFade = Math.max(0, Math.min(1, 1 - Math.max(0, ovalDist - 0.8) * 3.8));
-            }
-            if (edgeFade < 0.04) continue;
-
-            let red = src[p4] / 255;
-            let green = src[p4 + 1] / 255;
-            let blue = src[p4 + 2] / 255;
-
-            // Apply 3x3 Unsharp Mask on interior pixels for razor-sharp facial features
-            if (r > 0 && r < rows - 1 && c > 0 && c < cols - 1) {
-              const up = ((r - 1) * cols + c) * 4;
-              const dn = ((r + 1) * cols + c) * 4;
-              const lf = (r * cols + (c - 1)) * 4;
-              const rt = (r * cols + (c + 1)) * 4;
-
-              const avgR = (src[up] + src[dn] + src[lf] + src[rt]) / (4 * 255);
-              const avgG = (src[up + 1] + src[dn + 1] + src[lf + 1] + src[rt + 1]) / (4 * 255);
-              const avgB = (src[up + 2] + src[dn + 2] + src[lf + 2] + src[rt + 2]) / (4 * 255);
-
-              red = Math.min(1, Math.max(0, red + (red - avgR) * sharpAmount));
-              green = Math.min(1, Math.max(0, green + (green - avgG) * sharpAmount));
-              blue = Math.min(1, Math.max(0, blue + (blue - avgB) * sharpAmount));
-            }
-
-            const lum = red * 0.299 + green * 0.587 + blue * 0.114;
-            const wz = (lum - 0.45) * relief * 1.45;
-
-            // Keep highlights gently capped below Bloom threshold so skin stays crisp & natural
-            positions.push(wx, wy, wz);
-            colors.push(red * 0.86, green * 0.86, blue * 0.86);
-            alphas.push(edgeFade * 0.96);
-          }
-        }
-
-        if (cancelled) return;
-
-        const geom = new THREE.BufferGeometry();
-        geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-        geom.setAttribute('aColor', new THREE.Float32BufferAttribute(colors, 3));
-        geom.setAttribute('aAlpha', new THREE.Float32BufferAttribute(alphas, 1));
-
-        setGeometry((prev) => {
-          prev?.dispose();
-          return geom;
+        setAssets((prev) => {
+          disposeReliefAssets(prev);
+          return nextAssets;
         });
       } catch {
         // ignore invalid image
@@ -224,27 +402,36 @@ export function PortraitCloud3D({
     return () => {
       cancelled = true;
     };
-  }, [brand.mode, brand.imageDataUrl, brand.depthRelief]);
+  }, [brand.mode, brand.imageDataUrl, material]);
 
   useEffect(() => {
     return () => {
-      geometry?.dispose();
+      disposeReliefAssets(assets);
     };
-  }, [geometry]);
+  }, [assets]);
 
   useFrame((_, rawDelta) => {
     const dt = Math.min(rawDelta, 0.05);
     hoverTimeRef.current += dt;
     material.uniforms.uTime.value = hoverTimeRef.current;
 
-    const shouldShow = activeShape === 'brand' && brand.mode === 'image' && geometry !== null;
-    const targetVis = shouldShow ? 1.0 : 0.0;
-    visRef.current = THREE.MathUtils.lerp(visRef.current, targetVis, 1 - Math.exp(-dt * 2.8));
+    const shouldShow = activeShape === 'brand' && brand.mode === 'image' && assets !== null;
+    const targetDissolve = shouldShow ? 0.0 : 1.0;
+    // Materialize smoothly as stardust converges; dissolve crisply when bursting to next shape
+    const speed = shouldShow ? 1.85 : 3.2;
+    dissolveRef.current = THREE.MathUtils.lerp(
+      dissolveRef.current,
+      targetDissolve,
+      1 - Math.exp(-dt * speed),
+    );
+    if (Math.abs(dissolveRef.current - targetDissolve) < 0.002) {
+      dissolveRef.current = targetDissolve;
+    }
 
-    material.uniforms.uOpacity.value = visRef.current;
+    material.uniforms.uDissolve.value = dissolveRef.current;
 
     if (!groupRef.current) return;
-    groupRef.current.visible = visRef.current > 0.015;
+    groupRef.current.visible = dissolveRef.current < 0.992;
     if (!groupRef.current.visible) return;
 
     const ctrl = controlRef.current;
@@ -253,15 +440,15 @@ export function PortraitCloud3D({
     yawRef.current = THREE.MathUtils.lerp(yawRef.current, swayYaw, 1 - Math.exp(-dt * 4.5));
     pitchRef.current = THREE.MathUtils.lerp(pitchRef.current, swayPitch, 1 - Math.exp(-dt * 4.5));
 
-    groupRef.current.position.set(0, 0.4, 0.06);
+    groupRef.current.position.set(0, 0.4, 0.04);
     groupRef.current.rotation.set(pitchRef.current, yawRef.current, 0);
   });
 
-  if (!geometry) return null;
+  if (!assets) return null;
 
   return (
     <group ref={groupRef} visible={false}>
-      <points geometry={geometry} material={material} frustumCulled={false} renderOrder={4} />
+      <mesh geometry={assets.geometry} material={material} frustumCulled={false} renderOrder={4} />
     </group>
   );
 }

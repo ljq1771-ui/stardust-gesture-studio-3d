@@ -184,6 +184,7 @@ export function Scene3D({
       <PortraitCloud3D
         activeShape={activeShape}
         brand={brandConfig}
+        accentColor={activeAccent}
         controlRef={controlRef}
       />
 
